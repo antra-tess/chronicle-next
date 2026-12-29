@@ -935,6 +935,15 @@ impl Inner {
         if op.contains_empty_batch() {
             return Err(StoreError::InvalidOperation("AppendMany needs at least one item: an empty batch would be a record that appends nothing".into()));
         }
+        let new: &[Vec<u8>] = match &op {
+            StateOperation::Append(i) | StateOperation::Edit { new_value: i, .. } => std::slice::from_ref(i),
+            StateOperation::AppendMany(is) => is,
+            _ => &[],
+        };
+        for i in new {
+            // One item that isn't JSON would make the whole list unreadable.
+            serde_json::from_slice::<serde::de::IgnoredAny>(i).map_err(|e| StoreError::InvalidOperation(format!("an item for state '{state}' isn't JSON: {e}")))?;
+        }
         let cur = self.version(branch, state)?;
         let known = self.state_ids.get(state).copied();
         let strategy = known.and_then(|s| self.states[s as usize].strategy.clone());

@@ -420,7 +420,7 @@ impl StateUpdateRecord {
     /// stored as raw `bin` payloads. The previous JSON encoding rendered
     /// every value byte as a JSON integer (~4x size, per-byte parse cost) —
     /// on large states this made each chain read/write CPU-bound in serde
-    /// (2026-08-01 Mythos turn-boundary stalls: 10-30s per boundary against
+    /// (2026-08-01 turn-boundary stalls: 10-30s per boundary against
     /// a 114 MB messages snapshot).
     ///
     /// Returns the payload together with the encoding tag to stamp on the

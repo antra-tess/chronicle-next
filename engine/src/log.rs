@@ -184,7 +184,9 @@ impl Log {
         batch.add(COMMIT, &end);
         let file = self.segments.last().expect("a log has a segment");
         if let Err(e) = write_all(file, &batch.buf, self.off) {
-            if let Err(cut) = file.set_len(self.off) {
+            // Part of it may have landed; an open would cut that off, and so does this.
+            let landed = file.metadata().map_or(true, |m| m.len() > self.off);
+            if let Err(cut) = if landed { file.set_len(self.off) } else { Ok(()) } {
                 self.lost = Some(format!("a write to the log failed ({e}), and cutting it off failed too ({cut})"));
             }
             return Err(e.into());

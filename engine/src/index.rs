@@ -51,6 +51,8 @@ pub(crate) struct Index {
     cache: LruCache<u64, Arc<Node>>,
     pub blob_count: u64,
     pub blob_bytes: u64,
+    /// After a failed flush, how much must be waiting before the next try.
+    wait_for: usize,
 }
 
 /// Where in the log an index stands, with the small tables the store keeps in memory.
@@ -92,6 +94,7 @@ impl Index {
             cache: LruCache::new(NonZeroUsize::new(16 << 10).expect("not zero")),
             blob_count: 0,
             blob_bytes: 0,
+            wait_for: 0,
         }
     }
 
@@ -175,7 +178,7 @@ impl Index {
     }
 
     pub fn due(&self, rows: usize) -> bool {
-        self.pending.rows.len() >= rows || self.pending.bytes >= FLUSH_BYTES || self.pending.chunks.len() >= rows
+        self.pending.bytes >= self.wait_for && (self.pending.rows.len() >= rows || self.pending.bytes >= FLUSH_BYTES || self.pending.chunks.len() >= rows)
     }
 
     pub fn note(&mut self, bytes: usize) {
@@ -232,7 +235,11 @@ impl Index {
             }
             tx.commit()
         };
-        run(c).map_err(db)?;
+        if let Err(e) = run(c) {
+            self.wait_for = p.bytes * 2;
+            return Err(db(e));
+        }
+        self.wait_for = 0;
         let done = std::mem::take(&mut self.pending);
         for (id, n) in done.nodes {
             self.cache.put(id, n);

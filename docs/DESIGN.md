@@ -55,7 +55,7 @@ So the index never points past what is durable in the log.
 
 - No automatic snapshots, so no sequence numbers go to them.
 - A state update's `prev_update_offset`, and `stateHeadOffset`, are record ids, not file offsets.
-- A list operation on a value that isn't a JSON array is refused when it is written, not when it is read.
+- A list operation on a value that isn't a JSON array, and a list item that isn't JSON, are refused when written; the first chronicle took them, and reads failed later.
 - Registering a state, and making, switching or deleting a branch, are in the log in order with everything else, and become durable with it rather than at once.
 
 ## Not done

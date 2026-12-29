@@ -161,3 +161,24 @@ fn copy_into(from: &Path, to: &Path) {
         std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
     }
 }
+
+/// A writer stopped by a limit on file size, which cuts a write short as a full disk does.
+#[test]
+fn a_write_cut_short_leaves_every_whole_commit() {
+    for (seed, blocks) in [(1u32, 40), (2, 90), (3, 133), (4, 201), (5, 260)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("s");
+        // With the signal ignored the write returns an error, as ENOSPC would.
+        for ignore in ["", "trap '' XFSZ; "] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let out = Command::new("sh").arg("-c").arg(format!("{ignore}ulimit -f {blocks}; exec \"$0\" \"$@\"")).arg(writer()).args([dir.as_os_str(), seed.to_string().as_ref(), "0".as_ref()]).output().unwrap();
+            assert!(!out.status.success());
+            let said = String::from_utf8(out.stdout).unwrap();
+            let last = said.lines().rev().find_map(|l| l.strip_prefix("did ")?.parse().ok()).unwrap_or(0);
+            let s = open(&dir);
+            let w = settle(seed, last, &s);
+            assert!(w.steps <= last + 4);
+            w.check(&s, &format!("seed {seed} at {blocks} blocks"));
+        }
+    }
+}
