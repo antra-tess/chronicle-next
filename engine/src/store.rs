@@ -246,6 +246,8 @@ pub(crate) struct Inner {
     pub(crate) leaf_values: HashMap<(u64, String, FieldIndexKind), Arc<FieldValues>>,
     pub(crate) cache: LruCache<u64, Arc<[u8]>>,
     pub(crate) cached: usize,
+    /// Chunks written or read back since the store was opened: new values are put on these as they are.
+    pub(crate) sound: HashSet<u64>,
     pub(crate) tuning: Tuning,
     /// Set if memory and log may disagree; every call after it fails.
     pub(crate) broken: Option<String>,
@@ -480,6 +482,7 @@ impl Inner {
             leaf_values: HashMap::new(),
             cache: LruCache::unbounded(),
             cached: 0,
+            sound: HashSet::new(),
             tuning,
             broken: None,
         }
@@ -568,6 +571,15 @@ impl Inner {
         }
     }
 
+    /// Whether a chunk still reads back as this. A damaged one must not carry anything new.
+    fn is_sound(&mut self, loc: u64, piece: &[u8]) -> bool {
+        let sound = self.sound.contains(&loc) || self.content(loc, frame::CHUNK, 32).is_ok_and(|b| b == piece);
+        if sound {
+            self.sound.insert(loc);
+        }
+        sound
+    }
+
     /// The value as chunks, writing the ones the store doesn't have. `ready` holds chunks a caller compressed beforehand.
     pub(crate) fn store_whole(&mut self, b: &mut Batch, made: &mut HashMap<[u8; 32], u64>, v: &[u8], single: bool, ready: &HashMap<[u8; 32], Vec<u8>>) -> Result<Whole> {
         if v.len() <= INLINE {
@@ -582,7 +594,7 @@ impl Inner {
             let h = *blake3::hash(piece).as_bytes();
             let loc = match made.get(&h).copied() {
                 Some(l) => l,
-                None => match self.index.chunk(&h)? {
+                None => match self.index.chunk(&h)?.filter(|l| self.is_sound(*l, piece)) {
                     Some(l) => l,
                     None => {
                         let mut p = h.to_vec();
@@ -592,6 +604,7 @@ impl Inner {
                         }
                         let l = b.add(frame::CHUNK, &p);
                         made.insert(h, l);
+                        self.sound.insert(l);
                         l
                     }
                 },
@@ -599,6 +612,24 @@ impl Inner {
             locs.push(loc);
         }
         Ok(Whole::Chunks(locs.into(), v.len() as u64))
+    }
+
+    fn blob(&mut self, hash: &Hash) -> Result<Option<Blob>> {
+        let Some(row) = self.index.blob(&hash.0)? else { return Ok(None) };
+        let (kind, b) = self.log.read(row.loc)?;
+        if kind != frame::BLOB || b.get(..32) != Some(&hash.0[..]) {
+            return Err(StoreError::Corruption(format!("the index points blob {hash} at another record. Delete index.db, and the next open rebuilds it from the log")));
+        }
+        let mut r = Reader(&b[32..]);
+        let (content_type, _) = (r.s()?, r.u()?);
+        let whole = get_whole(&mut r)?;
+        let content = self.whole(row.loc | 1 << 62, &whole)?.to_vec();
+        Ok(Some(Blob { hash: *hash, content, content_type }))
+    }
+
+    /// Whether the store has these bytes and can read them; if not, storing them again mends it.
+    fn holds_blob(&mut self, hash: &Hash, content: &[u8]) -> Result<bool> {
+        Ok(self.index.blob(&hash.0)?.is_some() && self.blob(hash).is_ok_and(|b| b.is_some_and(|b| b.content == content)))
     }
 
     // ---- applying what the log says
@@ -634,11 +665,12 @@ impl Inner {
                 let h: [u8; 32] = p.get(..32).and_then(|h| h.try_into().ok()).ok_or_else(|| StoreError::Corruption("a blob without its hash".into()))?;
                 let mut r = Reader(&p[32..]);
                 let (kind, len) = (r.s()?, r.u()?);
+                // One stored again takes the place of one that couldn't be read.
                 if self.index.blob(&h)?.is_none() {
                     self.index.blob_count += 1;
                     self.index.blob_bytes += len;
-                    self.index.pending.blobs.insert(h, BlobRow { kind, len, loc });
                 }
+                self.index.pending.blobs.insert(h, BlobRow { kind, len, loc });
             }
             frame::STATE => {
                 let (id, entry): (u32, StateEntry) = rmp_serde::from_slice(p)?;
@@ -1302,6 +1334,8 @@ impl Store {
     /// Something in the directory that a new store shouldn't move in beside.
     fn foreign(path: &Path) -> Result<Option<String>> {
         const FINE: [&str; 10] = ["lost+found", ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems", "System Volume Information", "$RECYCLE.BIN", ".DS_Store", "LOCK", "blobs"];
+        // What `create` has there until its last step: a creation that was cut short, which starts over.
+        let unfinished = path.join("MANIFEST.new").exists();
         let entries = match fs::read_dir(path) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1309,7 +1343,7 @@ impl Store {
         };
         for e in entries {
             let name = e?.file_name().to_string_lossy().into_owned();
-            if !FINE.contains(&name.as_str()) {
+            if !FINE.contains(&name.as_str()) && !(unfinished && ["MANIFEST.new", "log-000001"].contains(&name.as_str())) {
                 return Ok(Some(name));
             }
         }
@@ -1326,24 +1360,32 @@ impl Store {
                 config.path.display()
             )));
         }
+        let staged = config.path.join("MANIFEST.new");
+        let unfinished = staged.exists();
         for f in ["records.log", "state.bin", "branches.bin", "log-000001"] {
-            if config.path.join(f).exists() {
+            if config.path.join(f).exists() && !(unfinished && f == "log-000001") {
                 return Err(StoreError::InvalidOperation(format!("create: {} holds {f} but no MANIFEST: a damaged Chronicle store, which create won't write over", config.path.display())));
             }
         }
-        let staged = config.path.join("MANIFEST.new");
+        // The MANIFEST takes its name last, so a store that has one also has a log with a commit in it.
         let mut f = File::create(&staged)?;
         std::io::Write::write_all(&mut f, &[&MAGIC[..], &[VERSION]].concat())?;
         f.sync_all()?;
+        if unfinished {
+            let _ = fs::remove_file(Log::segment_path(&config.path, 1));
+        }
+        let store = Self::start(config, lock, Tuning::default(), true)?;
         fs::rename(&staged, &manifest)?;
-        Self::start(config, lock, Tuning::default())
+        #[cfg(unix)]
+        File::open(&store.config.path)?.sync_all()?;
+        Ok(store)
     }
 
     pub fn open(config: StoreConfig) -> Result<Self> {
         Self::check_manifest(&config.path)?;
         let lock = Self::lock(&config.path)?;
         Self::check_manifest(&config.path)?;
-        Self::start(config, lock, Tuning::default())
+        Self::start(config, lock, Tuning::default(), false)
     }
 
     #[doc(hidden)]
@@ -1353,7 +1395,13 @@ impl Store {
         }
         let lock = Self::lock(&config.path)?;
         Self::check_manifest(&config.path)?;
-        Self::start(config, lock, tuning)
+        Self::start(config, lock, tuning, false)
+    }
+
+    /// The newest log file and how much of it a power cut can't take.
+    #[doc(hidden)]
+    pub fn synced(&self) -> (usize, u64) {
+        self.lock_inner().log.synced()
     }
 
     /// Lets go of the store without writing anything more, as a crash would.
@@ -1386,11 +1434,22 @@ impl Store {
         Ok(f)
     }
 
-    fn start(config: StoreConfig, lock: File, tuning: Tuning) -> Result<Self> {
+    fn start(config: StoreConfig, lock: File, tuning: Tuning, new: bool) -> Result<Self> {
+        let first = Log::segment_path(&config.path, 1);
+        if !new && !fs::metadata(&first).is_ok_and(|m| m.len() > 0) {
+            return Err(StoreError::Corruption(format!("{} is missing or empty, and a store that has been used can't be without it. Nothing was written; put it back", first.display())));
+        }
         let log = Log::open(&config.path, tuning.segment_bytes)?;
         let mut index = Index::new(&config.path);
         let (mut segment, mut off) = (1, 0);
         let at = index.load();
+        // The index is saved only once the log it speaks of is on the disk.
+        if let Some(p) = at.as_ref().filter(|p| !log.reaches(p.segment, p.off)) {
+            return Err(StoreError::Corruption(format!(
+                "the log ends before {} of file {}, which the index knows was on the disk: part of it is gone. Nothing was written. Put the log files back, or delete index.db to go on with what is left",
+                p.off, p.segment
+            )));
+        }
         let sound = at.as_ref().is_some_and(|p| log.commit_ends_at(p.segment, p.off, p.last_id));
         if !sound {
             index.discard()?;
@@ -1408,7 +1467,7 @@ impl Store {
         }
         // The log is read by one part of the store while another takes in what it says.
         let mut reading = Log::open(&config.path, tuning.segment_bytes)?;
-        let cut = reading.replay(segment, off, |frames, n, end| {
+        let cut = reading.replay(segment, off, &[frame::ITEM, frame::CHUNK, frame::BLOB], |frames, n, end| {
             for (kind, loc, p) in frames {
                 inner.apply(*kind, *loc, p)?;
             }
@@ -1531,7 +1590,7 @@ impl Store {
             return Err(StoreError::InvalidOperation(format!("a content type of {} bytes is longer than the {} a blob can hold", kind.len(), u16::MAX)));
         }
         let hash = Hash::from_bytes(content);
-        if self.lock_inner().index.blob(&hash.0)?.is_some() {
+        if self.lock_inner().holds_blob(&hash, content)? {
             return Ok(hash);
         }
         let media = ["image/", "audio/", "video/"].iter().any(|m| kind.starts_with(m)) && !kind.starts_with("image/svg");
@@ -1551,7 +1610,7 @@ impl Store {
         }
         let mut g = self.lock_inner();
         g.usable()?;
-        if g.index.blob(&hash.0)?.is_some() {
+        if g.holds_blob(&hash, content)? {
             return Ok(hash);
         }
         let mut b = g.log.batch()?;
@@ -1573,17 +1632,7 @@ impl Store {
     }
 
     pub fn get_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
-        let mut g = self.lock_inner();
-        let Some(row) = g.index.blob(&hash.0)? else { return Ok(None) };
-        let (kind, b) = g.log.read(row.loc)?;
-        if kind != frame::BLOB || b.get(..32) != Some(&hash.0[..]) {
-            return Err(StoreError::Corruption(format!("the index points blob {hash} at another record. Delete index.db, and the next open rebuilds it from the log")));
-        }
-        let mut r = Reader(&b[32..]);
-        let (content_type, _) = (r.s()?, r.u()?);
-        let whole = get_whole(&mut r)?;
-        let content = g.whole(row.loc | 1 << 62, &whole)?.to_vec();
-        Ok(Some(Blob { hash: *hash, content, content_type }))
+        self.lock_inner().blob(hash)
     }
 
     pub fn blob_len(&self, hash: &Hash) -> Result<Option<u64>> {
@@ -2070,7 +2119,11 @@ impl Drop for Store {
         if g.broken.is_some() {
             return;
         }
-        let r = g.log.sync().and_then(|_| if g.index.exists() || g.log.size() >= g.tuning.index_from { g.flush() } else { Ok(()) });
+        let last = g.last_id;
+        let r = g.log.sync_and_say_so(last).and_then(|said| {
+            g.commits += u64::from(said);
+            if g.index.exists() || g.log.size() >= g.tuning.index_from { g.flush() } else { Ok(()) }
+        });
         if let Err(error) = r {
             tracing::warn!(%error, path = %self.config.path.display(), "the last sync failed; the next open recovers what reached the disk");
         }

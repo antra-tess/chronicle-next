@@ -72,8 +72,8 @@ fn a_power_cut_loses_nothing_that_was_synced() {
                 let s = open(&dir);
                 let mut w = Work::new(seed);
                 let sizes = |d: &Path| -> Vec<u64> { (1..).map(|n| d.join(format!("log-{n:06}"))).take_while(|p| p.exists()).map(|p| p.metadata().unwrap().len()).collect() };
-                // (steps, log sizes, whether a sync had just finished, a copy of the index then)
-                let mut seen: Vec<(u64, Vec<u64>, bool, Option<std::path::PathBuf>)> = vec![];
+                // (steps, log sizes, whether a sync had just finished, a copy of the index then, what of the newest log was synced)
+                let mut seen: Vec<(u64, Vec<u64>, bool, Option<std::path::PathBuf>, (usize, u64))> = vec![];
                 for i in 0..2500u64 {
                     w.step(Some(&s));
                     let synced = i % 41 == 0;
@@ -91,7 +91,7 @@ fn a_power_cut_loses_nothing_that_was_synced() {
                         }
                         index = Some(d);
                     }
-                    seen.push((w.steps, sizes(&dir), synced, index));
+                    seen.push((w.steps, sizes(&dir), synced, index, s.synced()));
                 }
                 s.abandon();
                 let mut r = u64::from(seed) * 7919;
@@ -112,7 +112,7 @@ fn a_power_cut_loses_nothing_that_was_synced() {
                         let mut b = std::fs::read(dir.join(&name)).unwrap();
                         b.truncate(len as usize);
                         // The store syncs a file before it starts the next one.
-                        let sure = if n + 1 < seen[at].1.len() { len } else { safe.1.get(n).copied().unwrap_or(0) } as usize;
+                        let sure = if n + 1 < seen[at].1.len() { len } else { seen[at].4 .1 } as usize;
                         let mut end = sure;
                         let mut p = sure;
                         while p < b.len() {

@@ -51,6 +51,12 @@ fn run(seed: u32) {
         }
         let f = std::fs::OpenOptions::new().write(true).open(cut.join(&last)).unwrap();
         f.set_len(size * (k * 37 % 100) / 100).unwrap();
+        // An index that knows of more says so, and the store is left as it is.
+        if let Err(e) = Store::open_tuned(StoreConfig { path: cut.clone(), ..Default::default() }, SMALL) {
+            assert!(k % 2 == 1 && matches!(e, StoreError::Corruption(_)), "seed {seed} cut {k}: {e}");
+            assert_eq!(std::fs::metadata(cut.join(&last)).unwrap().len(), size * (k * 37 % 100) / 100);
+            no_index(&cut);
+        }
         let s = open(&cut);
         let n = s.stats().unwrap().record_count;
         for (id, seq, st) in &w.past {

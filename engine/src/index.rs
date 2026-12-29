@@ -234,11 +234,11 @@ impl Index {
                 for (id, d) in &p.checkpoints {
                     q.execute(params![*id as i64, sealed(d.clone())])?;
                 }
-                let mut q = tx.prepare_cached("insert or ignore into chunk values(?,?)")?;
+                let mut q = tx.prepare_cached("insert or replace into chunk values(?,?)")?;
                 for (h, loc) in &p.chunks {
                     q.execute(params![&h[..], *loc as i64])?;
                 }
-                let mut q = tx.prepare_cached("insert or ignore into blob values(?,?,?,?)")?;
+                let mut q = tx.prepare_cached("insert or replace into blob values(?,?,?,?)")?;
                 for (h, b) in &p.blobs {
                     q.execute(params![&h[..], b.kind, b.len as i64, b.loc as i64])?;
                 }

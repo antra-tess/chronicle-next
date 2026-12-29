@@ -23,7 +23,7 @@ A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the ty
 | 4 UPDATE | a state's new version: id, branch, sequence, time, state, the version it changes, and how |
 | 5 BRANCH | a branch made (with the version of each state it starts from), deleted, or made current |
 | 6 BLOB | sha256, type, length, the chunks it is made of |
-| 7 COMMIT | the last record id and the number of frames; ends every commit |
+| 7 COMMIT | the last record id, the number of frames, and how much of the file was synced by then; ends every commit |
 | 8 STATE | a state's number, name and strategy |
 | 9 FIELD | a field index registered on a state |
 
@@ -57,6 +57,19 @@ So the index never points past what is durable in the log.
 - A state update's `prev_update_offset`, and `stateHeadOffset`, are record ids, not file offsets.
 - A list operation on a value that isn't a JSON array, and a list item that isn't JSON, are refused when written; the first chronicle took them, and reads failed later.
 - Registering a state, and making, switching or deleting a branch, are in the log in order with everything else, and become durable with it rather than at once.
+
+## Damage and unfinished writes
+
+A crash or power cut can leave the newest log file with a broken end; damage can come anywhere, later. They need opposite answers, and COMMIT's note of what was synced tells them apart: if a commit after the bad place knew it to be synced, it is damage.
+
+| What is found | What happens |
+|---|---|
+| A broken end that was never synced | cut back to the last whole commit; whole commits among what is cut are kept in a file `cut-…` beside the log |
+| Damage to content (an item, a chunk, a blob) | the store opens with everything else; what needs that content says it can't be read |
+| Damage to anything else that was synced | the store doesn't open, and nothing is changed |
+| The log missing, empty, or shorter than the index knows | the store doesn't open, and nothing is changed; it never starts over as an empty one |
+
+Closing a store adds an empty commit after the last sync, so that what was written before it is known to have been synced. Storing a blob again, or saving a value, puts nothing on a damaged piece: what is reused is read back once first, and written again if it can't be.
 
 ## Additions to the API
 

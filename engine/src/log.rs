@@ -2,6 +2,8 @@
 //!
 //! A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers type and payload.
 //! A commit is written with one write call and counts only once its last frame, COMMIT, is whole.
+//! COMMIT holds the last record id, the number of frames before it, and how much of the file was
+//! synced when it was written, which tells an unfinished write from later damage.
 //! A segment is never changed once the next one exists.
 
 use crate::error::{Result, StoreError};
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const FRAME: usize = 9;
 pub(crate) const COMMIT: u8 = 7;
+const COMMIT_LEN: usize = 20;
 const SYNC_EVERY: u32 = 100;
 const SYNC_BYTES: u64 = 64 << 20;
 
@@ -60,6 +63,10 @@ pub(crate) struct Log {
     pub off: u64,
     sealed_bytes: u64,
     segment_bytes: u64,
+    /// How much of the newest segment is known to be on the disk.
+    synced: u64,
+    /// The end of the newest segment when nothing in it was left to say as synced.
+    said_to: u64,
     unsynced: u32,
     sync_every: u32,
     unsynced_bytes: u64,
@@ -95,7 +102,7 @@ impl Log {
                 Self::segment_path(dir, segments.len() + 1).display()
             )));
         }
-        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None };
+        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, synced: 0, said_to: 0, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None };
         if log.segments.is_empty() {
             log.add_segment()?;
         }
@@ -113,6 +120,8 @@ impl Log {
         self.sealed_bytes += self.off;
         self.segments.push(f);
         self.off = 0;
+        self.synced = 0;
+        self.said_to = 0;
         Ok(())
     }
 
@@ -125,6 +134,10 @@ impl Log {
         self.sealed_bytes + self.off
     }
 
+    pub fn synced(&self) -> (usize, u64) {
+        (self.segments.len(), self.synced)
+    }
+
     pub fn segment(&self) -> usize {
         self.segments.len()
     }
@@ -133,11 +146,15 @@ impl Log {
         n >= 1 && n <= self.segments.len()
     }
 
+    pub fn reaches(&self, segment: usize, off: u64) -> bool {
+        self.holds_segment(segment) && self.segments[segment - 1].metadata().is_ok_and(|m| m.len() >= off)
+    }
+
     /// Whether a commit frame naming `last_id` ends at this place.
     pub fn commit_ends_at(&self, segment: usize, off: u64, last_id: u64) -> bool {
-        let Some(at) = off.checked_sub(FRAME as u64 + 12) else { return false };
+        let Some(at) = off.checked_sub((FRAME + COMMIT_LEN) as u64) else { return false };
         self.holds_segment(segment)
-            && matches!(self.read((segment as u64) << 32 | at), Ok((COMMIT, p)) if p.len() == 12 && p[..8] == last_id.to_le_bytes())
+            && matches!(self.read((segment as u64) << 32 | at), Ok((COMMIT, p)) if p.len() == COMMIT_LEN && p[..8] == last_id.to_le_bytes())
     }
 
     pub fn read(&self, loc: Loc) -> Result<(u8, Vec<u8>)> {
@@ -183,9 +200,10 @@ impl Log {
 
     /// Writes the batch and its COMMIT frame. Nothing of it counts unless all of it is there.
     pub fn commit(&mut self, batch: &mut Batch, last_id: u64) -> Result<()> {
-        let mut end = [0u8; 12];
+        let mut end = [0u8; COMMIT_LEN];
         end[..8].copy_from_slice(&last_id.to_le_bytes());
-        end[8..].copy_from_slice(&batch.frames.to_le_bytes());
+        end[8..12].copy_from_slice(&batch.frames.to_le_bytes());
+        end[12..].copy_from_slice(&self.synced.to_le_bytes());
         let body = batch.buf.len();
         batch.add(COMMIT, &end);
         let file = self.segments.last().expect("a log has a segment");
@@ -220,12 +238,29 @@ impl Log {
             }
             self.unsynced = 0;
             self.unsynced_bytes = 0;
+            self.synced = self.off;
         }
         Ok(())
     }
 
-    /// Hands every whole commit after a place to `each`, then cuts a broken end off the newest segment.
-    pub fn replay(&mut self, segment: usize, off: u64, mut each: impl FnMut(&[(u8, Loc, &[u8])], usize, u64) -> Result<()>) -> Result<Option<(u64, u64)>> {
+    /// Syncs, then says so in the log with an empty commit: later damage to anything before it is known as damage.
+    /// Returns whether there was anything to say.
+    pub fn sync_and_say_so(&mut self, last_id: u64) -> Result<bool> {
+        self.sync()?;
+        if self.off == self.said_to {
+            return Ok(false);
+        }
+        let mut b = self.batch()?;
+        self.commit(&mut b, last_id)?;
+        self.said_to = self.off;
+        Ok(true)
+    }
+
+    /// Hands every whole commit after a place to `each`. A newest segment that ends in an unfinished
+    /// write is cut back to its last whole commit. Damage to what had been synced is never cut:
+    /// a frame of `content` that no longer matches its checksum is left out, and whatever needed it
+    /// says so when read; damage to anything else refuses the store.
+    pub fn replay(&mut self, segment: usize, off: u64, content: &[u8], mut each: impl FnMut(&[(u8, Loc, &[u8])], usize, u64) -> Result<()>) -> Result<Option<(u64, u64)>> {
         let last = self.segments.len();
         for n in segment..=last {
             let file = self.segments[n - 1].try_clone()?;
@@ -236,6 +271,9 @@ impl Log {
             let mut win_at = start;
             // Frames of the commit being read, as ranges of the window; the window grows to hold them all.
             let mut frames: Vec<(u8, u64, usize)> = Vec::new();
+            // Where the checked part of a damaged segment begins to be known as synced, once asked.
+            let mut settled: Option<u64> = (n < last).then_some(u64::MAX);
+            let mut left_out = 0;
             loop {
                 let have = |win: &Vec<u8>, at: u64, n: usize| at + n as u64 <= win_at + win.len() as u64;
                 let mut need = FRAME;
@@ -259,13 +297,28 @@ impl Log {
                 let kind = win[i + 8];
                 let payload = &win[i + FRAME..i + need];
                 if u32::from_le_bytes(win[i + 4..i + 8].try_into().expect("four bytes")) != crc(kind, payload) {
-                    break;
+                    let known = match settled {
+                        Some(k) => k,
+                        None => *settled.insert(self.synced_past(n, pos)?),
+                    };
+                    if pos >= known || !content.contains(&kind) {
+                        break;
+                    }
+                    tracing::warn!(segment = n, at = pos, "a damaged piece of content in the log was left out; what needs it can't be read");
+                    left_out += 1;
+                    pos += need as u64;
+                    continue;
                 }
                 pos += need as u64;
                 if kind != COMMIT {
                     frames.push((kind, pos - need as u64, need - FRAME));
                     continue;
                 }
+                if payload.len() == COMMIT_LEN && u32::from_le_bytes(payload[8..12].try_into().expect("four bytes")) as usize != frames.len() + left_out {
+                    pos -= need as u64;
+                    break;
+                }
+                left_out = 0;
                 let view: Vec<(u8, Loc, &[u8])> = frames
                     .iter()
                     .map(|&(k, at, len)| {
@@ -284,6 +337,16 @@ impl Log {
                         Self::segment_path(&self.dir, n).display()
                     )));
                 }
+                if self.synced_past(n, good)? > good {
+                    return Err(StoreError::Corruption(format!(
+                        "{} is damaged at {pos}, in a part that had been synced; refusing to open, since cutting it off would lose what follows",
+                        Self::segment_path(&self.dir, n).display()
+                    )));
+                }
+                if n == 1 && good == 0 {
+                    return Err(StoreError::Corruption(format!("{} has no whole commit at its start; nothing was changed", Self::segment_path(&self.dir, n).display())));
+                }
+                self.keep_cut(n, good, size)?;
                 self.segments[n - 1].set_len(good)?;
                 full_sync(&self.segments[n - 1])?;
                 self.off = good;
@@ -291,9 +354,50 @@ impl Log {
             }
             if n == last {
                 self.off = good;
+                self.said_to = good;
             }
         }
         Ok(None)
+    }
+
+    /// How much of a segment any whole commit after a place knew to be synced.
+    fn synced_past(&self, n: usize, from: u64) -> Result<u64> {
+        let mut most = 0;
+        self.commits_after(n, from, |p| most = most.max(u64::from_le_bytes(p[12..].try_into().expect("eight bytes"))))?;
+        Ok(most)
+    }
+
+    /// Finds whole COMMIT frames wherever they are: past damage, frames can't be followed one by one.
+    fn commits_after(&self, n: usize, from: u64, mut found: impl FnMut(&[u8])) -> Result<()> {
+        let file = &self.segments[n - 1];
+        let size = file.metadata()?.len();
+        let whole = FRAME + COMMIT_LEN;
+        let mut at = from;
+        while at + whole as u64 <= size {
+            let mut b = vec![0u8; (size - at).min(16 << 20) as usize];
+            let got = read_some(file, &mut b, at)?;
+            for i in 0..got.saturating_sub(whole - 1) {
+                let f = &b[i..i + whole];
+                if f[8] == COMMIT && f[..4] == (COMMIT_LEN as u32).to_le_bytes() && f[4..8] == crc(COMMIT, &f[FRAME..]).to_le_bytes() {
+                    found(&f[FRAME..]);
+                }
+            }
+            at += (got.saturating_sub(whole - 1)).max(1) as u64;
+        }
+        Ok(())
+    }
+
+    /// Writes that were never acknowledged as synced are dropped, but a whole commit among them is
+    /// kept beside the log, since only a lost sync could make it matter.
+    fn keep_cut(&self, n: usize, good: u64, size: u64) -> Result<()> {
+        let mut commits = 0;
+        self.commits_after(n, good, |_| commits += 1)?;
+        if commits > 0 {
+            let mut b = vec![0u8; (size - good) as usize];
+            let got = read_some(&self.segments[n - 1], &mut b, good)?;
+            fs::write(self.dir.join(format!("cut-{n:06}-{good}")), &b[..got])?;
+        }
+        Ok(())
     }
 }
 
