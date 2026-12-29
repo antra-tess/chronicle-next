@@ -1,0 +1,33 @@
+import {Store,textOf,type Orig} from '../src/store.ts';import {Log,Model,decode,split,hb,canonStr,empty,type M,type Upd} from '../src/orig.ts';import fs from 'node:fs';
+const [,,src,dst,metaFile]=process.argv;const meta=JSON.parse(fs.readFileSync(metaFile,'utf8')),strat=new Map<string,string>(meta.states.map((x:any)=>[x.id,x.strategy]));const log=new Log(src+'/records.log'),model=new Model(log,strat);fs.rmSync(dst,{recursive:true,force:true});
+const s=new Store(dst,{syncEvery:1000,flushEvery:8000});const t0=performance.now(),say=(...a:any[])=>console.log(((performance.now()-t0)/1000).toFixed(0)+'s',...a);
+s.commit(()=>{for(const b of meta.branches.sort((a:any,b:any)=>a.id-b.id))s.fork(b.name,0,0,+b.id,{parent:b.parentId,point:b.branchPoint,head:b.head,created:b.created});s.put(1,'__import',Buffer.from(JSON.stringify({current:meta.current,states:meta.states})),0)});
+const seqOf=new Map<number,number>(),ids=new Map<string,Map<bigint,number>>();const kinds:any={};let n=0,recs=0,orphan=new Set<number>();const known=new Set(meta.branches.map((b:any)=>+b.id));
+const idm=(st:string)=>{let m=ids.get(st);if(!m)ids.set(st,m=new Map());return m};
+const item=(st:string,b:Buffer,reuse:boolean)=>{const j=JSON.parse(b.toString()),h=Bun.hash.xxHash64(canonStr(j)),m=idm(st);if(reuse){const o=m.get(h);if(o!==undefined)return o}const o=j&&typeof j==='object'&&!Array.isArray(j)?j:{};let mt:string|null=null;if(st.endsWith(':summaries')){const{content,responseContent,...r}=o;mt=JSON.stringify(r)}const id=s.newItem(o.id===undefined?null:String(o.id),+(o.timestamp??o.created)||0,o.metadata?.inboundSource?.channelId??o.metadata?.channelId??null,o.tokens??Math.ceil(b.length/4),mt,b);m.set(h,id);return id};
+let batch:(()=>void)[]=[],bytes=0;const flush=()=>{if(!batch.length)return;const b=batch;batch=[];bytes=0;s.commit(()=>{for(const f of b)f()})};
+// Records are handled inside one commit per group; each keeps its original id, sequence and times.
+const one=(r:any,u:Upd|null)=>{const o:Orig=[r.rid,r.seq,r.ts,u&&u.uts!==r.ts?u.uts:0];if(!u){s.op(r.b,'record:'+r.type,'r',0,r.enc,0,r.pay,o);recs++;return}
+ const st=u.st,m=model.before(r.b,u),was=m.off;let prev=u.prev===null?0:seqOf.get(u.prev);const unread=prev===undefined||m.k==='x';const op=u.op,b=r.b;let q:number;const len=m.n;const K=(k:string)=>kinds[k]=(kinds[k]??0)+1;
+ const inc=op.t!=='Set'&&op.t!=='Snapshot';
+ if(unread&&inc){const list=op.items??(op.t==='DeltaSnapshot'?split(op.bytes!)!:op.bytes?[op.bytes]:[]);q=s.op(b,st,'x',0,op.start??op.index??0,op.end??0,new Uint8Array(Uint32Array.from(list.map(x=>item(st,x,op.t==='DeltaSnapshot'))).buffer),o);model.apply(m,u,r.off);m.k='x';K('unreadable '+op.t)}
+ else if(op.t==='Append'||op.t==='AppendMany'){const L=op.items??[op.bytes!];q=s.splice(b,st,len,0,L.map(x=>item(st,x,false)),prev,o);model.apply(m,u,r.off);K('append')}
+ else if(op.t==='Edit'){q=s.splice(b,st,op.index!,1,[item(st,op.bytes!,false)],prev,o);model.apply(m,u,r.off);if(m.k==='x')throw Error('edit out of range');K('edit')}
+ else if(op.t==='Redact'){const a=Math.min(op.start!,len),e=Math.min(op.end!,len);q=s.splice(b,st,a,Math.max(0,e-a),[],prev,o);model.apply(m,u,r.off);K('remove')}
+ else if(op.t==='TreeSet'||op.t==='TreeRemove'||op.t==='TreeBatch'){q=s.setMap(b,st,op.tree!,prev,o);model.apply(m,u,r.off);K('map')}
+ else{ // whole values and chronicle's own snapshots: store only what differs from the version before
+  const B={k:m.k,a:m.a.slice(0,m.n),n:m.n,m:m.m&&new Map(m.m)};model.apply(m,u,r.off);if(unread)prev=0;
+  if(m.k==='v'){q=s.put(b,st,m.v!,prev,o);K('value')}
+  else if(m.k==='m'){const ch:[string,any][]=[];const old=unread||B.k!=='m'?new Map<string,string>():B.m!;for(const k of old.keys())if(!m.m!.has(k))ch.push([k,null]);for(const[k,v]of m.m!)if(old.get(k)!==v)ch.push([k,JSON.parse(v)]);if(!ch.length&&B.k==='m'){q=s.op(b,st,'n',prev!,0,0,new Uint8Array(0),o);K('snapshot, same');}else{q=s.setMap(b,st,ch,B.k==='m'&&!unread?prev:0,o);K(op.t+' changed the map')}}
+  else if(m.k==='l'){const list=!unread&&B.k==='l',on=list?B.n:0;let a=0,z=0;while(a<on&&a<m.n&&B.a[a]===m.a[a])a++;while(z<on-a&&z<m.n-a&&B.a[on-1-z]===m.a[m.n-1-z])z++;if(list&&a===on&&a===m.n){q=s.op(b,st,'n',prev!,0,0,new Uint8Array(0),o);K('snapshot, same')}
+   else{let raw:Buffer[]|null=null,base=0;if(op.t==='DeltaSnapshot'){raw=split(op.bytes!)!;base=m.n-raw.length}else raw=split(op.bytes!)!;const mm=idm(st),L:number[]=[];for(let i=a;i<m.n-z;i++){const x=mm.get(m.a[i]);if(x!==undefined)L.push(x);else{if(i<base)throw Error('no source for item');L.push(item(st,raw[i-base],true))}}q=s.splice(b,st,a,on-a-z,L,list?prev:0,o);K(op.t==='Set'?'whole list':op.t+' changed the list')}}
+  else throw Error('kind '+m.k)}
+ model.done(m,was);seqOf.set(r.off,q)};
+let grp:any[]=[],gb=0;const run=()=>{if(!grp.length)return;s.commit(()=>{for(const[r,u]of grp)one(r,u)});grp=[];gb=0};
+for(const r of log){n++;if(!known.has(r.b)){orphan.add(r.b)}grp.push([r,r.type==='state_update'?decode(r):null]);gb+=r.pay.length;if(grp.length>=1000||gb>16<<20)run();if(n%100000===0)say(n,'records',(r.off/1e9).toFixed(1)+' GB read','rss',(process.memoryUsage().rss/1e9).toFixed(1))}run();
+if(orphan.size)s.commit(()=>{for(const b of orphan)s.fork('(deleted '+b+')',0,0,b)});
+let moved=0;for(let i=0;i<meta.heads.length;i+=500)s.commit(()=>{for(const[b,st,off]of meta.heads.slice(i,i+500)){const q=seqOf.get(off);if(q===undefined)throw Error('head without record '+b+' '+st);const k=s.states.get(st)!;if(s.headSeq(b,k)!==q){s.op(b,st,'h',q,0,0,new Uint8Array(0));moved++}}});
+say('records',n,'other',recs,'orphan branches',[...orphan],'heads',meta.heads.length,'pointed',moved,JSON.stringify(kinds),JSON.stringify({...model.stats,errors:model.stats.errors.slice(0,5)}));
+const B:[number,string,string][]=[];for(const d of fs.readdirSync(src+'/blobs')){const p=src+'/blobs/'+d;if(!fs.statSync(p).isDirectory())continue;for(const f of fs.readdirSync(p))B.push([fs.statSync(p+'/'+f).mtimeMs,p+'/'+f,f])}B.sort((a,b)=>a[0]-b[0]);let c=0,by=0;
+for(const[,p,h]of B){const f=fs.readFileSync(p),k=f.readUInt16LE(5),l=Number(f.readBigUInt64LE(7+k));if(f.readUInt32BE(0)!==0x424c4200||f[4]!==1||f.length!==7+k+8+l+4)throw Error('blob '+p);s.commit(()=>s.putBlob(h,f.toString('utf8',7,7+k),f.subarray(15+k,15+k+l)));by+=l;if(++c%5000===0)say(c,'blobs',(by/1e9).toFixed(1)+' GB')}
+s.close();const sz=(re:RegExp)=>(fs.readdirSync(dst).filter(x=>re.test(x)).reduce((a,x)=>a+fs.statSync(dst+'/'+x).size,0)/1e9).toFixed(2);say('DONE blobs',c,(by/1e9).toFixed(1)+' GB; new store GB: log',sz(/^log/),'index',sz(/^index/),'text',sz(/^text/),'items',s.item,'chunks',s.chunkN,'nodes',s.nodeN);

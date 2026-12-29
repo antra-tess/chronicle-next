@@ -1,0 +1,13 @@
+[package]
+name="cnext"
+version="0.0.1"
+edition="2021"
+[lib]
+crate-type=["cdylib"]
+[dependencies]
+regex="1"
+memmap2="0.9"
+blake3="1"
+[profile.release]
+opt-level=3
+lto=true

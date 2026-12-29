@@ -1,0 +1,7 @@
+target/
+node_modules/
+/old/
+*.db
+*.db-*
+*.log
+.DS_Store

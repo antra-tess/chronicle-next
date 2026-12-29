@@ -1,0 +1,2 @@
+import {createRequire} from 'node:module';import fs from 'node:fs';const [,,path,out]=process.argv;const {JsStore}=createRequire(import.meta.url)(process.env.L8+'/index.js');const s=JsStore.open({path});const cur=s.currentBranch().name,B=s.listBranches(),S=s.listStates(),H=[];
+for(const b of B){s.switchBranch(b.name);for(const x of S){const o=s.stateHeadOffset(x.id);if(o!=null)H.push([+b.id,x.id,o])}}fs.writeFileSync(out,JSON.stringify({current:cur,branches:B,states:S,heads:H}));s.close();console.log(B.length,S.length,H.length)
