@@ -1398,6 +1398,10 @@ impl Store {
         Self::start(config, lock, tuning, false)
     }
 
+    pub(crate) fn state_names(&self) -> Vec<String> {
+        self.lock_inner().states.iter().map(|s| s.name.clone()).collect()
+    }
+
     /// The newest log file and how much of it a power cut can't take.
     #[doc(hidden)]
     pub fn synced(&self) -> (usize, u64) {

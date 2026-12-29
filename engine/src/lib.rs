@@ -7,6 +7,8 @@ mod codec;
 pub mod error;
 mod field_index;
 #[doc(hidden)]
+pub mod back;
+#[doc(hidden)]
 pub mod import;
 mod index;
 mod log;
