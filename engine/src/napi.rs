@@ -1682,6 +1682,25 @@ impl JsStore {
         Ok(slice.map(Buffer::from))
     }
 
+    /// Where each item of an AppendLog state is kept: eight bytes each, a
+    /// little-endian integer. A place never comes to hold another item, on
+    /// any branch, so what is derived from an item can be cached under its
+    /// place. Returns `null` for a state that isn't kept as a list.
+    #[napi]
+    pub fn get_state_item_places(&self, state_id: String) -> Result<Option<Buffer>> {
+        let (store, branch) = self.target()?;
+        let places = store.get_state_item_places_on(branch, &state_id).map_err(to_napi_error)?;
+        Ok(places.map(Buffer::from))
+    }
+
+    /// The items at places `getStateItemPlaces` gave, as one JSON array.
+    #[napi]
+    pub fn get_items_at_places(&self, places: Vec<i64>) -> Result<Buffer> {
+        let (store, _) = self.target()?;
+        let places: Vec<u64> = places.into_iter().map(|p| p as u64).collect();
+        Ok(Buffer::from(store.get_items_at_places(&places).map_err(to_napi_error)?))
+    }
+
     /// Get a single item of an AppendLog state by index, as JSON.
     ///
     /// O(item size) once the per-item cache is warm — unlike `getStateJson`,

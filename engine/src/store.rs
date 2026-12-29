@@ -1694,6 +1694,27 @@ impl Store {
         }
     }
 
+    /// Where each item of a list is in the log, as little-endian u64s. An item's place never holds
+    /// anything else, so what a caller works out from an item can be kept under it for good.
+    pub fn get_state_item_places_on(&self, branch: BranchId, state: &str) -> Result<Option<Vec<u8>>> {
+        let mut g = self.lock_inner();
+        let Some(v) = g.version(branch, state)? else { return Ok(None) };
+        let Val::List(l) = &v.val else { return Ok(None) };
+        let mut out = Vec::with_capacity(l.len() as usize * 8);
+        l.each(&mut g.index, 0, l.len(), &mut |_, e| {
+            out.extend_from_slice(&e.loc.to_le_bytes());
+            Ok(())
+        })?;
+        Ok(Some(out))
+    }
+
+    /// The items at these places, as one JSON array.
+    pub fn get_items_at_places(&self, places: &[u64]) -> Result<Vec<u8>> {
+        let mut g = self.lock_inner();
+        let items = places.iter().map(|&loc| g.item(Entry { loc, len: 0, hash: 0 })).collect::<Result<Vec<_>>>()?;
+        Ok(join(items.iter().map(|b| &b[..])))
+    }
+
     // ---- snapshots, which this store doesn't need: any version is a few steps from a checkpoint
 
     pub fn compact_state_on(&self, branch: BranchId, state: &str) -> Result<Option<Record>> {

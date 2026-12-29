@@ -58,6 +58,10 @@ So the index never points past what is durable in the log.
 - A list operation on a value that isn't a JSON array, and a list item that isn't JSON, are refused when written; the first chronicle took them, and reads failed later.
 - Registering a state, and making, switching or deleting a branch, are in the log in order with everything else, and become durable with it rather than at once.
 
+## Additions to the API
+
+- `getStateItemPlaces(state)` gives where each item of a list is in the log, and `getItemsAtPlaces(places)` reads items there. A place never comes to hold anything else, so what a caller derives from an item can be kept under its place and never goes stale.
+
 ## Not done
 
 - Import from the first chronicle into the engine (the prototype has it).
