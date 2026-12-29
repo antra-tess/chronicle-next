@@ -62,9 +62,18 @@ So the index never points past what is durable in the log.
 
 - `getStateItemPlaces(state)` gives where each item of a list is in the log, and `getItemsAtPlaces(places)` reads items there. A place never comes to hold anything else, so what a caller derives from an item can be kept under its place and never goes stale.
 
+- `putDerived(name, bytes, replace)` and `getDerived(name)` keep bytes a caller derived from the store, such as measurements of its items by place. They live in the index, which is never ahead of the log and is dropped when it disagrees with it, so they can't describe content that a power cut took back.
+
+## Import
+
+`node import.mjs <the first chronicle's folder> <old store> <new store>` brings a store over: every record with its id, sequence and time, every version of every state, every branch and blob. The old store's library gives its catalog (branches, strategies, heads); its log is read once, by its own rules. The old store isn't changed.
+
+- Text is kept to the letter. Some of the first chronicle's snapshots sorted an item's fields; from there on its readers saw that text, so the import takes it over.
+- A state's updates on a branch are one chain, except where an old repair cut some out. The store notes where such a chain jumps, and reads of the past follow it.
+- `tests/import.mjs` compares random stores through both libraries; `tests/same.mjs` compares an imported store with its original.
+
 ## Not done
 
-- Import from the first chronicle into the engine (the prototype has it).
 - Search.
 - Permanent deletion.
 - Several processes reading one store.

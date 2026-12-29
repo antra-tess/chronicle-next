@@ -1693,6 +1693,22 @@ impl JsStore {
         Ok(places.map(Buffer::from))
     }
 
+    /// Keep bytes derived from the store, which can be derived again, under a
+    /// name: after what is there, or instead of it. They may name items by
+    /// place. The store drops them when it has to rebuild its index.
+    #[napi]
+    pub fn put_derived(&self, name: String, data: Buffer, replace: bool) -> Result<()> {
+        let (store, _) = self.target()?;
+        store.put_derived(&name, &data, replace).map_err(to_napi_error)
+    }
+
+    /// What `putDerived` kept under a name, in order.
+    #[napi]
+    pub fn get_derived(&self, name: String) -> Result<Vec<Buffer>> {
+        let (store, _) = self.target()?;
+        Ok(store.get_derived(&name).map_err(to_napi_error)?.into_iter().map(Buffer::from).collect())
+    }
+
     /// The items at places `getStateItemPlaces` gave, as one JSON array.
     #[napi]
     pub fn get_items_at_places(&self, places: Vec<i64>) -> Result<Buffer> {

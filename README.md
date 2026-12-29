@@ -23,6 +23,12 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the format and the rules.
 cd engine && cargo build --release --examples && cargo test --release
 ```
 
+Import, against the first chronicle's own library:
+
+```bash
+cd engine && node tests/import.mjs <its folder> <this engine's folder>
+```
+
 The prototype's:
 
 ```bash

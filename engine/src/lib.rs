@@ -6,6 +6,8 @@
 mod codec;
 pub mod error;
 mod field_index;
+#[doc(hidden)]
+pub mod import;
 mod index;
 mod log;
 #[cfg(feature = "napi-bindings")]

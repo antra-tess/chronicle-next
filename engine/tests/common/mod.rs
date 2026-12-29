@@ -7,7 +7,14 @@ use std::path::Path;
 pub const SMALL: Tuning = Tuning { segment_bytes: 300_000, index_from: 60_000, flush_rows: 250 };
 
 pub fn open(dir: &Path) -> Store {
-    Store::open_tuned(StoreConfig { path: dir.into(), ..Default::default() }, SMALL).unwrap()
+    for _ in 0..200 {
+        match Store::open_tuned(StoreConfig { path: dir.into(), ..Default::default() }, SMALL) {
+            // A child that another test thread is starting holds a copy of every open lock until it is running.
+            Err(StoreError::Locked) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            other => return other.unwrap(),
+        }
+    }
+    panic!("{} stays locked", dir.display());
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]

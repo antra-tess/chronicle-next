@@ -170,11 +170,32 @@ impl Index {
              create table if not exists node(id integer primary key,d blob);
              create table if not exists ck(id integer primary key,d blob);
              create table if not exists chunk(h blob primary key,loc int) without rowid;
-             create table if not exists blob(h blob primary key,t text,len int,loc int) without rowid;",
+             create table if not exists blob(h blob primary key,t text,len int,loc int) without rowid;
+             create table if not exists derived(n integer primary key,name text,d blob);",
         )
         .map_err(db)?;
         c.set_prepared_statement_cache_capacity(64);
         Ok(c)
+    }
+
+    /// Keeps something a caller derived from the store. It goes when the index does, and the index is
+    /// never ahead of the log, so it can speak of places in the log.
+    pub fn put_derived(&mut self, name: &str, data: &[u8], replace: bool) -> Result<()> {
+        let c = self.db.as_mut().expect("the index was flushed just before");
+        let tx = c.transaction().map_err(db)?;
+        if replace {
+            tx.execute("delete from derived where name=?", [name]).map_err(db)?;
+        }
+        tx.execute("insert into derived(name,d) values(?,?)", params![name, sealed(crate::codec::pack(data))]).map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
+    /// What was kept under a name, in order; nothing if any of it is damaged, since it can be derived again.
+    pub fn derived(&self, name: &str) -> Result<Vec<Vec<u8>>> {
+        let Some(c) = &self.db else { return Ok(vec![]) };
+        let mut q = c.prepare_cached("select d from derived where name=? order by n").map_err(db)?;
+        let rows = q.query_map([name], |r| r.get::<_, Vec<u8>>(0)).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+        Ok(rows.into_iter().map(|d| crate::codec::unpack(unseal(&d)?)).collect::<Result<Vec<_>>>().unwrap_or_default())
     }
 
     pub fn due(&self, rows: usize) -> bool {

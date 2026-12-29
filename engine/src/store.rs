@@ -33,7 +33,7 @@ const LIST_EVERY: u32 = 64;
 const MAP_EVERY: u32 = 256;
 const CACHE_BYTES: usize = 64 << 20;
 
-mod frame {
+pub(crate) mod frame {
     pub const ITEM: u8 = 1;
     pub const CHUNK: u8 = 2;
     pub const RECORD: u8 = 3;
@@ -110,13 +110,13 @@ pub struct StateInfo {
 
 /// A whole value: in its record, or as chunks.
 #[derive(Clone, Debug)]
-enum Whole {
+pub(crate) enum Whole {
     Inline(Arc<[u8]>),
     Chunks(Arc<[u64]>, u64),
 }
 
 #[derive(Clone, Debug)]
-enum Val {
+pub(crate) enum Val {
     None,
     List(List),
     /// With the number of top-level items if it is a JSON array.
@@ -126,16 +126,16 @@ enum Val {
 
 /// A state as one record left it.
 #[derive(Clone, Debug)]
-struct Version {
-    id: u64,
-    val: Val,
-    since: u32,
+pub(crate) struct Version {
+    pub(crate) id: u64,
+    pub(crate) val: Val,
+    pub(crate) since: u32,
 }
 
 /// What an update did, in the caller's words, with the numbers it named.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u8)]
-enum Said {
+pub(crate) enum Said {
     Set,
     Append,
     AppendMany,
@@ -154,52 +154,52 @@ impl Said {
     }
 }
 
-enum Act {
+pub(crate) enum Act {
     Splice { at: u64, del: u64, items: Vec<Entry> },
     Whole(Whole, u64),
     Map(Vec<TreeOp>),
     Same,
 }
 
-struct Update {
-    id: u64,
-    branch: u64,
-    seq: u64,
-    time: i64,
-    state: u32,
+pub(crate) struct Update {
+    pub(crate) id: u64,
+    pub(crate) branch: u64,
+    pub(crate) seq: u64,
+    pub(crate) time: i64,
+    pub(crate) state: u32,
     /// The version this one changes; 0 to start from nothing.
-    from: u64,
+    pub(crate) from: u64,
     /// The state's version before, which is `from` except where a write replaced everything.
-    prev: u64,
-    said: Said,
-    a: u64,
-    b: u64,
-    act: Act,
+    pub(crate) prev: u64,
+    pub(crate) said: Said,
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    pub(crate) act: Act,
 }
 
-struct Plain {
-    id: u64,
-    branch: u64,
-    seq: u64,
-    time: i64,
-    kind: String,
-    encoding: PayloadEncoding,
-    caused_by: Vec<u64>,
-    linked_to: Vec<u64>,
-    payload: Vec<u8>,
+pub(crate) struct Plain {
+    pub(crate) id: u64,
+    pub(crate) branch: u64,
+    pub(crate) seq: u64,
+    pub(crate) time: i64,
+    pub(crate) kind: String,
+    pub(crate) encoding: PayloadEncoding,
+    pub(crate) caused_by: Vec<u64>,
+    pub(crate) linked_to: Vec<u64>,
+    pub(crate) payload: Vec<u8>,
 }
 
 #[derive(Clone)]
-struct Head {
-    id: u64,
-    version: Option<Arc<Version>>,
+pub(crate) struct Head {
+    pub(crate) id: u64,
+    pub(crate) version: Option<Arc<Version>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct StateEntry {
-    name: String,
+pub(crate) struct StateEntry {
+    pub(crate) name: String,
     /// None for a state that was written without being registered.
-    strategy: Option<StateStrategy>,
+    pub(crate) strategy: Option<StateStrategy>,
 }
 
 /// The small tables, all in memory; saved whole with the index.
@@ -212,34 +212,43 @@ struct Catalog {
     kinds: Vec<String>,
     heads: Vec<(u64, Vec<(u32, u64)>)>,
     fields: Vec<(u64, u32, String, FieldIndexKind)>,
+    records: u64,
+    jumps: Vec<(u64, u32, u64, u64)>,
 }
 
-struct FieldEntry {
+pub(crate) struct FieldEntry {
     kind: FieldIndexKind,
     found: Option<(u64, Arc<ChunkValues>)>,
 }
 
-struct Inner {
-    log: Log,
-    index: Index,
-    last_id: u64,
-    commits: u64,
-    branches: BTreeMap<u64, Branch>,
-    by_name: HashMap<String, u64>,
-    next_branch: u64,
-    current: u64,
-    states: Vec<StateEntry>,
-    state_ids: HashMap<String, u32>,
-    kinds: Vec<String>,
-    kind_ids: HashMap<String, u32>,
-    heads: HashMap<u64, HashMap<u32, Head>>,
-    fields: HashMap<(u64, u32, String), FieldEntry>,
-    leaf_values: HashMap<(u64, String, FieldIndexKind), Arc<FieldValues>>,
-    cache: LruCache<u64, Arc<[u8]>>,
-    cached: usize,
-    tuning: Tuning,
+pub(crate) struct Inner {
+    pub(crate) log: Log,
+    pub(crate) index: Index,
+    pub(crate) last_id: u64,
+    /// How many records there are; ids can have gaps.
+    pub(crate) records: u64,
+    pub(crate) commits: u64,
+    pub(crate) branches: BTreeMap<u64, Branch>,
+    pub(crate) by_name: HashMap<String, u64>,
+    pub(crate) next_branch: u64,
+    pub(crate) current: u64,
+    pub(crate) states: Vec<StateEntry>,
+    pub(crate) state_ids: HashMap<String, u32>,
+    pub(crate) kinds: Vec<String>,
+    pub(crate) kind_ids: HashMap<String, u32>,
+    pub(crate) heads: HashMap<u64, HashMap<u32, Head>>,
+    pub(crate) fields: HashMap<(u64, u32, String), FieldEntry>,
+    /// Where a state's history on a branch doesn't go on from the update before it there: from
+    /// which sequence, and with which version. Only imported stores have these, from old repairs.
+    pub(crate) jumps: BTreeMap<(u64, u32, u64), u64>,
+    /// A version an import has at hand for the update it is about to write.
+    pub(crate) at_hand: Option<Arc<Version>>,
+    pub(crate) leaf_values: HashMap<(u64, String, FieldIndexKind), Arc<FieldValues>>,
+    pub(crate) cache: LruCache<u64, Arc<[u8]>>,
+    pub(crate) cached: usize,
+    pub(crate) tuning: Tuning,
     /// Set if memory and log may disagree; every call after it fails.
-    broken: Option<String>,
+    pub(crate) broken: Option<String>,
 }
 
 pub struct Store {
@@ -260,7 +269,7 @@ fn json(v: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 /// A JSON array's items as they are written, or None if it isn't an array.
-fn array_items(b: &[u8]) -> Result<Option<Vec<&[u8]>>> {
+pub(crate) fn array_items(b: &[u8]) -> Result<Option<Vec<&[u8]>>> {
     if b.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -318,7 +327,7 @@ fn chunk_ends(b: &[u8]) -> Vec<usize> {
     out
 }
 
-fn put_whole(w: &mut Writer, v: &Whole) {
+pub(crate) fn put_whole(w: &mut Writer, v: &Whole) {
     match v {
         Whole::Inline(b) => {
             w.u(0);
@@ -350,7 +359,7 @@ fn get_whole(r: &mut Reader) -> Result<Whole> {
 }
 
 impl Update {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         for v in [self.id, self.branch, self.seq] {
             w.u(v);
@@ -399,7 +408,7 @@ impl Update {
 }
 
 impl Plain {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         for v in [self.id, self.branch, self.seq] {
             w.u(v);
@@ -454,6 +463,7 @@ impl Inner {
             log,
             index,
             last_id: 0,
+            records: 0,
             commits: 0,
             branches: BTreeMap::from([(1, main)]),
             by_name: HashMap::from([(MAIN.to_string(), 1)]),
@@ -465,6 +475,8 @@ impl Inner {
             kind_ids: HashMap::from([("state_update".to_string(), 0)]),
             heads: HashMap::new(),
             fields: HashMap::new(),
+            jumps: BTreeMap::new(),
+            at_hand: None,
             leaf_values: HashMap::new(),
             cache: LruCache::unbounded(),
             cached: 0,
@@ -482,12 +494,16 @@ impl Inner {
             kinds: self.kinds.clone(),
             heads: self.heads.iter().map(|(b, hs)| (*b, hs.iter().map(|(s, h)| (*s, h.id)).collect())).collect(),
             fields: self.fields.iter().map(|((b, s, p), f)| (*b, *s, p.clone(), f.kind)).collect(),
+            records: self.records,
+            jumps: self.jumps.iter().map(|((b, s, q), id)| (*b, *s, *q, *id)).collect(),
         };
         Ok(rmp_serde::to_vec(&c)?)
     }
 
     fn restore(&mut self, p: Position) -> Result<()> {
         let c: Catalog = rmp_serde::from_slice(&p.catalog)?;
+        self.records = c.records;
+        self.jumps = c.jumps.into_iter().map(|(b, s, q, id)| ((b, s, q), id)).collect();
         (self.last_id, self.commits, self.next_branch, self.current) = (p.last_id, p.commits, c.next_branch, c.current);
         self.by_name = c.branches.iter().map(|b| (b.name.clone(), b.id.0)).collect();
         self.branches = c.branches.into_iter().map(|b| (b.id.0, b)).collect();
@@ -530,7 +546,7 @@ impl Inner {
         Ok(b)
     }
 
-    fn whole(&mut self, key: u64, v: &Whole) -> Result<Arc<[u8]>> {
+    pub(crate) fn whole(&mut self, key: u64, v: &Whole) -> Result<Arc<[u8]>> {
         match v {
             Whole::Inline(b) => Ok(Arc::clone(b)),
             Whole::Chunks(locs, len) => {
@@ -553,7 +569,7 @@ impl Inner {
     }
 
     /// The value as chunks, writing the ones the store doesn't have. `ready` holds chunks a caller compressed beforehand.
-    fn store_whole(&mut self, b: &mut Batch, made: &mut HashMap<[u8; 32], u64>, v: &[u8], single: bool, ready: &HashMap<[u8; 32], Vec<u8>>) -> Result<Whole> {
+    pub(crate) fn store_whole(&mut self, b: &mut Batch, made: &mut HashMap<[u8; 32], u64>, v: &[u8], single: bool, ready: &HashMap<[u8; 32], Vec<u8>>) -> Result<Whole> {
         if v.len() <= INLINE {
             return Ok(Whole::Inline(v.into()));
         }
@@ -606,6 +622,9 @@ impl Inner {
                 self.took(u.id, Row { branch: u.branch, seq: u.seq, kind: 0, state: u.state, loc, prev: u.from })?;
                 self.index.note(64);
                 let (branch, state, id) = (u.branch, u.state, u.id);
+                if self.heads.get(&branch).and_then(|h| h.get(&state)).is_some_and(|h| h.id != u.prev) {
+                    self.jumps.insert((branch, state, u.seq), u.prev);
+                }
                 let before = if u.from == 0 { Arc::new(Version { id: 0, val: Val::None, since: 0 }) } else { self.take_version(branch, state, u.from)? };
                 let after = self.step(before, u, true)?;
                 self.heads.entry(branch).or_default().insert(state, Head { id, version: Some(after) });
@@ -640,6 +659,7 @@ impl Inner {
 
     fn took(&mut self, id: u64, row: Row) -> Result<()> {
         self.last_id = self.last_id.max(id);
+        self.records += 1;
         if let Some(b) = self.branches.get_mut(&row.branch) {
             b.head = Sequence(row.seq);
         }
@@ -652,6 +672,13 @@ impl Inner {
             BranchChange::Made(b, heads) => {
                 self.next_branch = self.next_branch.max(b.id.0 + 1);
                 let parents = b.parent.and_then(|p| self.heads.get(&p.0));
+                if let Some(had) = self.heads.get(&b.id.0) {
+                    for (s, id) in &heads {
+                        if had.get(s).is_some_and(|h| h.id != *id) {
+                            self.jumps.insert((b.id.0, *s, b.head.0 + 1), *id);
+                        }
+                    }
+                }
                 // A head the parent still has comes with its loaded version.
                 let heads = heads.into_iter().map(|(s, id)| (s, parents.and_then(|h| h.get(&s)).filter(|h| h.id == id).cloned().unwrap_or(Head { id, version: None }))).collect();
                 self.heads.insert(b.id.0, heads);
@@ -681,7 +708,10 @@ impl Inner {
     }
 
     /// A version to build on. A branch's own head is taken out of it, so that changing it copies nothing.
-    fn take_version(&mut self, branch: u64, state: u32, id: u64) -> Result<Arc<Version>> {
+    pub(crate) fn take_version(&mut self, branch: u64, state: u32, id: u64) -> Result<Arc<Version>> {
+        if self.at_hand.as_ref().is_some_and(|v| v.id == id) {
+            return Ok(self.at_hand.take().expect("looked at just before"));
+        }
         if let Some(h) = self.heads.get_mut(&branch).and_then(|h| h.get_mut(&state)) {
             if h.id == id {
                 if let Some(v) = h.version.take() {
@@ -813,7 +843,7 @@ impl Inner {
     }
 
     /// Writes the batch and applies it; the caller has checked everything it could.
-    fn commit(&mut self, mut b: Batch, last_id: u64) -> Result<()> {
+    pub(crate) fn commit(&mut self, mut b: Batch, last_id: u64) -> Result<()> {
         if b.frames == 0 {
             return Ok(());
         }
@@ -882,8 +912,19 @@ impl Inner {
             if row.seq <= at {
                 return Ok(Some(id));
             }
+            let jump = self.jumps.range((row.branch, state, 0)..=(row.branch, state, row.seq)).next_back().map(|(k, to)| (k.2, *to));
             if let Some(found) = self.index.update_at(row.branch, state, at, id)? {
-                return Ok(Some(found));
+                let since = jump.map_or(0, |j| j.0);
+                if since == 0 || self.index.row(found)?.is_some_and(|r| r.seq >= since) {
+                    return Ok(Some(found));
+                }
+            }
+            if let Some((_, to)) = jump {
+                if to == 0 {
+                    return Ok(None);
+                }
+                id = to;
+                continue;
             }
             // Everything on this branch is later: go on with what its first update changed.
             let first = self.index.first_update(row.branch, state)?.ok_or_else(|| StoreError::Corruption(format!("no first update on branch {}", row.branch)))?;
@@ -912,7 +953,7 @@ impl Inner {
         at.into_iter().map(|e| self.item(e)).collect()
     }
 
-    fn count(v: &Version) -> usize {
+    pub(crate) fn count(v: &Version) -> usize {
         match &v.val {
             Val::None => 0,
             Val::List(l) => l.len() as usize,
@@ -921,7 +962,7 @@ impl Inner {
         }
     }
 
-    fn add_item(b: &mut Batch, item: &[u8]) -> Entry {
+    pub(crate) fn add_item(b: &mut Batch, item: &[u8]) -> Entry {
         Entry { loc: b.add(frame::ITEM, &pack(item)), len: item.len() as u32, hash: xxh3_64(item) }
     }
 
@@ -1155,13 +1196,13 @@ impl Inner {
         Ok((b, parent.name))
     }
 
-    fn branch_change(&mut self, c: &BranchChange) -> Result<()> {
+    pub(crate) fn branch_change(&mut self, c: &BranchChange) -> Result<()> {
         let mut b = self.log.batch()?;
         b.add(frame::BRANCH, &rmp_serde::to_vec(c)?);
         self.commit(b, self.last_id)
     }
 
-    fn put_state(&mut self, id: &str, strategy: StateStrategy) -> Result<()> {
+    pub(crate) fn put_state(&mut self, id: &str, strategy: StateStrategy) -> Result<()> {
         let n = self.state_ids.get(id).copied().unwrap_or(self.states.len() as u32);
         let mut b = self.log.batch()?;
         b.add(frame::STATE, &rmp_serde::to_vec(&(n, StateEntry { name: id.into(), strategy: Some(strategy) }))?);
@@ -1224,7 +1265,7 @@ impl Inner {
 }
 
 #[derive(Serialize, Deserialize)]
-enum BranchChange {
+pub(crate) enum BranchChange {
     Made(Branch, Vec<(u32, u64)>),
     Gone(u64),
     Current(u64),
@@ -1393,7 +1434,7 @@ impl Store {
         Ok(Store { config, _lock: lock, inner: Mutex::new(inner), subscriptions: SubscriptionManager::new(), auto_snapshot: AtomicBool::new(true), recovery })
     }
 
-    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock()
     }
 
@@ -1715,6 +1756,20 @@ impl Store {
         Ok(join(items.iter().map(|b| &b[..])))
     }
 
+    /// Keeps bytes a caller derived from the store and could derive again: after what is there
+    /// under the name, or in its place. They may speak of items by place.
+    pub fn put_derived(&self, name: &str, data: &[u8], replace: bool) -> Result<()> {
+        let mut g = self.lock_inner();
+        g.usable()?;
+        g.flush()?;
+        g.index.put_derived(name, data, replace)
+    }
+
+    /// What is kept under a name, in the order it came. Empty again whenever the index was rebuilt.
+    pub fn get_derived(&self, name: &str) -> Result<Vec<Vec<u8>>> {
+        self.lock_inner().index.derived(name)
+    }
+
     // ---- snapshots, which this store doesn't need: any version is a few steps from a checkpoint
 
     pub fn compact_state_on(&self, branch: BranchId, state: &str) -> Result<Option<Record>> {
@@ -1940,7 +1995,7 @@ impl Store {
     pub fn stats(&self) -> Result<StoreStats> {
         let g = self.lock_inner();
         Ok(StoreStats {
-            record_count: g.last_id,
+            record_count: g.records,
             blob_count: g.index.blob_count,
             branch_count: g.branches.len() as u64,
             state_slot_count: g.states.iter().filter(|s| s.strategy.is_some()).count() as u64,

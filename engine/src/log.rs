@@ -61,6 +61,7 @@ pub(crate) struct Log {
     sealed_bytes: u64,
     segment_bytes: u64,
     unsynced: u32,
+    sync_every: u32,
     unsynced_bytes: u64,
     /// Set when a write or sync failed in a way that leaves the file's state unknown.
     lost: Option<String>,
@@ -94,7 +95,7 @@ impl Log {
                 Self::segment_path(dir, segments.len() + 1).display()
             )));
         }
-        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, unsynced: 0, unsynced_bytes: 0, lost: None };
+        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None };
         if log.segments.is_empty() {
             log.add_segment()?;
         }
@@ -113,6 +114,11 @@ impl Log {
         self.segments.push(f);
         self.off = 0;
         Ok(())
+    }
+
+    /// How many commits may wait for a sync; an import, which starts over if it is cut off, needs none on the way.
+    pub fn sync_every(&mut self, commits: u32) {
+        self.sync_every = commits;
     }
 
     pub fn size(&self) -> u64 {
@@ -195,7 +201,7 @@ impl Log {
         self.unsynced += 1;
         self.unsynced_bytes += batch.buf.len() as u64;
         batch.buf.truncate(body);
-        if self.unsynced >= SYNC_EVERY || self.unsynced_bytes >= SYNC_BYTES {
+        if self.unsynced >= self.sync_every || self.unsynced_bytes >= SYNC_BYTES {
             // The commit stands either way; a failure here refuses the writes after it.
             let _ = self.sync();
         }
