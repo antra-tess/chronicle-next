@@ -4,39 +4,43 @@
 
 | File | What | If lost |
 |---|---|---|
+| `MANIFEST` | the format's version | the store doesn't open until it is put back |
 | `log-000001`, ... | every commit, append-only, a new file about every 256 MB | the data is lost |
-| `index.db` | SQLite: where things are, list trees, checkpoints | rebuilt from the log at the next open |
-| `text`, `text.off` | message text for search | rebuilt with the index |
-| `lock` | held while a process has the store open | made again |
+| `index.db` | SQLite: where things are, list trees, checkpoints; a store under 4 MB has none and replays its log | rebuilt from the log at the next open |
+| `LOCK` | held while a process has the store open | made again |
 
 A log file is never changed once the next one exists. Permanent deletion will be the one exception, as a separate operation that rewrites a file.
 
 ## Log records
 
-A record is `length u32, crc32 u32, type u8, payload`; the checksum covers the type and payload. Every read checks it.
+A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the type and payload, and every read checks it. Numbers in payloads are variable-length.
 
 | Type | Payload |
 |---|---|
-| ITEM | one list item: id, own id, time, channel, tokens, then its bytes (zstd when that helps) |
-| CHUNK | id, blake3, bytes of a piece of a value |
-| OP | branch, state, kind, previous version, arguments |
-| FORK | a branch: id, name, parent, the version it starts from |
-| BLOB | hash, type, the chunks it is made of |
-| STATE | a number for a state's name |
-| COMMIT | the sequence reached and the number of records |
+| 1 ITEM | one list item's bytes (zstd when that helps) |
+| 2 CHUNK | blake3 hash, bytes of a piece of a value |
+| 3 RECORD | a record a caller appended: id, branch, sequence, time, type, causes, links, payload |
+| 4 UPDATE | a state's new version: id, branch, sequence, time, state, the version it changes, and how |
+| 5 BRANCH | a branch made (with the version of each state it starts from), deleted, or made current |
+| 6 BLOB | sha256, type, length, the chunks it is made of |
+| 7 COMMIT | the last record id and the number of frames; ends every commit |
+| 8 STATE | a state's number, name and strategy |
+| 9 FIELD | a field index registered on a state |
 
-A commit is written with one write call and counts only once its COMMIT record is whole. OP, FORK and BLOB records each take the next sequence number.
+A commit is written with one write call and counts only once its COMMIT frame is whole. A place in the log is a file number and an offset, and a list entry or a value names its content by place, so reading it takes no lookup.
 
-Operation kinds: `s` splice a list (append, edit and remove are all splices), `v` whole value, `m` map changes, `n` same value as a new version, `h` point a branch at a version, `x` imported content whose earlier version was unreadable, `r` any other record.
+An update changes its state in one of four ways: splice a list (append, edit and remove are all splices), a whole value (in the record up to 2 KB, else as chunks), changes to a tree, or nothing (a new version of the same value).
+
+The prototype numbers its record types differently; the two don't read each other's stores.
 
 ## Lists
 
-A list version is a tree of counted nodes, up to 64 entries a leaf and 64 children a node, plus a tail of fewer than 64 entries. An entry is `item id, tokens, time`, so planning a context reads sizes without reading texts. Nodes are never changed; an edit writes the path to it again. A version keeps a checkpoint when it made nodes or 64 versions after the last, so reading any version applies at most 64 operations.
+A list version is a tree of counted nodes, up to 64 entries a leaf and 64 children a node, plus a tail of fewer than 64 entries. An entry is `place, length, hash`, so sizes are known without reading the items. Nodes are never changed; an edit writes the path to it again. A version keeps a checkpoint when it made nodes or 64 versions after the last, so reading any version applies at most 64 operations.
 
 ## Order of writes
 
 1. The commit goes to the log. By default the log is synced every 100 commits, and whenever the caller asks.
-2. The index is written in batches: sync the log, write and sync the search text, then commit to SQLite along with the log position it covers.
+2. The index is written in batches: sync the log, then commit to SQLite along with the log position it covers.
 
 So the index never points past what is durable in the log.
 
@@ -47,9 +51,16 @@ So the index never points past what is durable in the log.
 3. Replay the commits after that position, through the same code live writes use.
 4. A broken end of the newest log file is cut back to the last whole commit. Damage anywhere else refuses the open.
 
+## Differences from the first chronicle
+
+- No automatic snapshots, so no sequence numbers go to them.
+- A state update's `prev_update_offset`, and `stateHeadOffset`, are record ids, not file offsets.
+- A list operation on a value that isn't a JSON array is refused when it is written, not when it is read.
+- Registering a state, and making, switching or deleting a branch, are in the log in order with everything else, and become durable with it rather than at once.
+
 ## Not done
 
+- Import from the first chronicle into the engine (the prototype has it).
+- Search.
 - Permanent deletion.
-- Checksums on index pages. SQLite notices some damage but not all; the log is the truth, but a flipped bit in the index could be read as a wrong answer.
 - Several processes reading one store.
-- `prototype/tools/import.ts` keeps chronicle's record ids, sequences and times, and its strategies as data; it doesn't recreate field indexes or subscriptions.

@@ -11,13 +11,19 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the format and the rules.
 
 ## Layout
 
+- `engine/`: the store in Rust, with Node bindings that keep chronicle's JavaScript API. `engine/install.sh <checkout>` builds it and puts it in place of a checkout's `@animalabs/chronicle`.
 - `prototype/`: a working reference in TypeScript (Bun) with a small Rust library. It fixes the format and is what the real implementation is tested against.
   - `src/store.ts` the store, `src/orig.ts` a reader for chronicle's log
   - `tools/` import from chronicle, compare every version, compare with chronicle's own reader
   - `test/` randomized checks, process kills, simulated power cuts
-- Next: a Rust core with Node bindings that keep chronicle's JavaScript API.
 
 ## Running the checks
+
+```bash
+cd engine && cargo build --release --examples && cargo test --release
+```
+
+The prototype's:
 
 ```bash
 (cd prototype/native && cargo build --release)
