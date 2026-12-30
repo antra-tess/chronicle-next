@@ -79,4 +79,16 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
   }
   fs.rmSync(tmp, { recursive: true });
 }
+{
+  // A number reads the same whichever way it is asked for, and as it was written.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), s = New.openOrCreate({ path: path.join(tmp, 's') });
+  s.registerState({ id: 'list', strategy: 'append_log' });
+  let r = 7;
+  const numbers = Array.from({ length: 3000 }, () => ((r = (Math.imul(r, 1103515245) + 12345) >>> 0) % 9973) / (1 + ((r >>> 9) % 997)));
+  for (let i = 0; i < 3000; i += 100) s.appendToStateJson('list', numbers.slice(i, i + 100));
+  const places = new BigUint64Array(new Uint8Array(s.getStateItemPlaces('list')).buffer);
+  for (const read of [s.getStateJson('list'), JSON.parse(s.getStateSlice('list', 0, 30)), JSON.parse(s.getItemsAtPlaces(Array.from(places, Number))), Array.from(places, (_, i) => s.getStateItemJson('list', i))]) assert.deepEqual(read.flat(), numbers);
+  s.close();
+  fs.rmSync(tmp, { recursive: true });
+}
 console.log('all the same');
