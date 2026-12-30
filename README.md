@@ -1,6 +1,6 @@
 # chronicle-next
 
-A redesign of [chronicle](https://github.com/anima-research/chronicle), the branching store under Connectome agents. Private while it is being proven; not used by any agent.
+A redesign of [chronicle](https://github.com/anima-research/chronicle), the branching store under Connectome agents. Experimental: it is still being reviewed and proven, no agent runs on it yet, and its format may change.
 
 - **Append-only log files are the only truth.** The SQLite index, the list trees and the search text are derived, and can be rebuilt from the log.
 - **Content is stored once.** Whole values are split into chunks by content, so saving a large value again costs only what changed.
@@ -29,6 +29,18 @@ Import, against the first chronicle's own library:
 cd engine && node tests/import.mjs <its folder> <this engine's folder>
 ```
 
+## Moving a store over, and back
+
+```bash
+cd engine && cargo build --release --bins
+node import.mjs <first chronicle's folder> <old store> <new store>        # on a copy, while the old one is in use
+node import.mjs <first chronicle's folder> <old store> <new store> rest   # what it got since, with nothing using either
+node current.mjs <first chronicle's folder> <this engine's folder> <old store> <new store>
+node back.mjs <first chronicle's folder> <new store> <a copy of the old store>   # everything written since, into the old format
+```
+
+`tests/switch.mjs` does all of it with random histories.
+
 The prototype's:
 
 ```bash
@@ -48,3 +60,7 @@ bun tools/import.ts <store> <new store> meta.json   # then tools/blobs.ts <store
 bun tools/verify.ts <store> <new store> meta.json
 bun tools/oracle.ts <copy> <new store> meta.json
 ```
+
+## Licence
+
+MIT, like chronicle, from whose source the types, the subscriptions and the bindings' surface come.
