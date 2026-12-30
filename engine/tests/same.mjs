@@ -1,5 +1,6 @@
 // Compares an imported store with the one it came from, each through its own library:
 // node tests/same.mjs <first chronicle's folder> <this engine's folder> <old store> <new store> [moments] [records]
+// TIMES=no leaves out records' times, which a store written back into gives its own.
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -29,7 +30,7 @@ const big = new Set(S.filter((s) => (old.getStateLen(s) ?? 0) > 20000 || s.endsW
 for (let i = 0; t < Number(moments) && i < 20 * Number(moments); i++) { const b = B[rand(B.length)], s = S[rand(S.length)]; if (big.has(s) && ++large > 25) continue; if (old.view(b.name).stateHeadOffset(s) === null) continue; const at = 1 + rand(b.head); t++; compare(() => old.view(b.name).getStateJsonAt(s, at), () => now.view(b.name).getStateJsonAt(s, at), `${b.name} ${s} at ${at}`, past); }
 say('past moments', t, 'different', past.length, JSON.stringify(past.slice(0, 12)));
 const total = old.stats().recordCount, wrong = []; let kinds = {};
-for (let i = 0; i < Number(records); i++) { const id = String(1 + rand(total)); const [a, b] = [old.getRecord(id), now.getRecord(id)]; const f = (x) => x && [x.id, x.sequence, x.branch ?? x.branchId, x.recordType ?? x.type, x.timestamp].join(); const kind = a?.recordType ?? a?.type ?? 'none'; kinds[kind] = (kinds[kind] ?? 0) + 1; if (f(a) !== f(b) || (a && kind !== 'state_update' && !a.payload.equals(b.payload))) wrong.push([id, f(a), f(b)]); }
+for (let i = 0; i < Number(records); i++) { const id = String(i % 2 ? total - rand(Math.min(total, 20000)) : 1 + rand(total)); const [a, b] = [old.getRecord(id), now.getRecord(id)]; const f = (x) => x && [x.id, x.sequence, x.branch ?? x.branchId, x.recordType ?? x.type, process.env.TIMES === 'no' ? '' : x.timestamp].join(); const kind = a?.recordType ?? a?.type ?? 'none'; kinds[kind] = (kinds[kind] ?? 0) + 1; if (f(a) !== f(b) || (a && kind !== 'state_update' && !a.payload.equals(b.payload))) wrong.push([id, f(a), f(b)]); }
 say('records', records, JSON.stringify(kinds), 'different', wrong.length, JSON.stringify(wrong.slice(0, 5)));
 const [os, ns] = [old.stats(), now.stats()]; say('stats', JSON.stringify(os), JSON.stringify(ns));
 const names = new Set(); for (const s of S) { const b = old.getState(s); if (b && b.length < 700e6) for (let i = 0; i < b.length; i += 50e6) for (const m of b.subarray(i, i + 50e6 + 200).toString('latin1').matchAll(/"hash":"([0-9a-f]{64})"/g)) names.add(m[1]); }

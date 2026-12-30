@@ -496,7 +496,7 @@ fn apply_tree(t: &mut TreeState, ops: Vec<TreeOp>) {
     }
 }
 
-/// Where an import stands, kept beside the new store: what the rest of the old log needs, and where
+/// Where an import stands, kept in the new store's folder: what the rest of the old log needs, and where
 /// in the new log everything written after the import begins.
 #[derive(Serialize, Deserialize)]
 pub struct Progress {
@@ -511,9 +511,7 @@ pub struct Progress {
 }
 
 pub fn progress_file(new: &Path) -> std::path::PathBuf {
-    let mut p = new.as_os_str().to_owned();
-    p.push(".import");
-    p.into()
+    new.join("import.progress")
 }
 
 pub fn read_progress(new: &Path) -> Result<Progress> {
