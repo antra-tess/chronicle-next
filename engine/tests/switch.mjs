@@ -43,4 +43,40 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
   fs.rmSync(tmp, { recursive: true });
   console.log(`${what}: ${r.said.trim().split('\n').at(-1)}`);
 }
+{
+  // A deleted branch's number isn't given out again, and a store changed since its import takes no rest.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), from = path.join(tmp, 'old'), to = path.join(tmp, 'new');
+  let s = Old.openOrCreate({ path: from });
+  s.registerState({ id: 'list', strategy: 'append_log' });
+  s.appendToStateJson('list', 'base');
+  s.createBranch('discarded');
+  s.view('discarded').setStateJson('list', ['private']);
+  s.deleteBranch('discarded');
+  s.close();
+  assert.ok(run('import.mjs', from, to).ok);
+  s = New.open({ path: to });
+  s.createBranch('fresh');
+  const v = s.view('fresh');
+  assert.deepEqual(v.query({}), [], 'a new branch has no records');
+  v.appendToStateJson('list', 'more');
+  assert.deepEqual(v.getStateJsonAt('list', 2), ['base', 'more']);
+  s.close();
+  const r = run('back.mjs', to, from);
+  assert.ok(r.ok, r.said);
+  s = Old.open({ path: from });
+  assert.deepEqual([s.getStateJson('list'), s.view('fresh').getStateJson('list')], [['base'], ['base', 'more']]);
+  s.close();
+  for (const change of [(k) => k.createBranch('mine'), (k) => k.registerState({ id: 'mine', strategy: 'snapshot' }), (k) => k.storeBlob(Buffer.from('mine'), 'text/plain')]) {
+    fs.rmSync(to, { recursive: true });
+    assert.ok(run('import.mjs', from, to).ok);
+    s = New.open({ path: to });
+    s.close();
+    assert.ok(run('import.mjs', from, to, 'rest').ok, 'opening it changes nothing');
+    s = New.open({ path: to });
+    change(s);
+    s.close();
+    assert.ok(!run('import.mjs', from, to, 'rest').ok, `a store changed since its import takes no rest: ${change}`);
+  }
+  fs.rmSync(tmp, { recursive: true });
+}
 console.log('all the same');

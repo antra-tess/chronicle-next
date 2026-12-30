@@ -6,6 +6,7 @@
 //! is the last whole value and the operations after it, where a delta snapshot stands for the
 //! operations since the snapshot before it.
 
+use crate::log::Log;
 use crate::error::{Result, StoreError};
 use crate::log::Batch;
 use crate::store::{array_items, frame, Act, BranchChange, Inner, Plain, Said, StateEntry, Store, StoreConfig, Update, Val, Version};
@@ -503,7 +504,6 @@ pub struct Progress {
     /// How much of the old log is in, and a hash of the last of it, which names this very log.
     old_size: u64,
     old_end: String,
-    last_id: u64,
     pub segment: usize,
     pub off: u64,
     ids: Vec<(u64, u64)>,
@@ -527,6 +527,38 @@ impl Progress {
     }
 }
 
+/// The names of the states the old store holds values for, registered or not: those the new one has, where
+/// there is one, and those in what the old log got since.
+pub fn names(old: &Path, new: Option<&Path>) -> Result<std::collections::BTreeSet<String>> {
+    let (mut names, mut from) = (std::collections::BTreeSet::new(), 0);
+    if let Some(new) = new {
+        from = read_progress(new)?.old_size;
+        names.extend(Store::open(StoreConfig { path: new.into(), ..Default::default() })?.state_names());
+    }
+    let file = File::open(old.join("records.log"))?;
+    let size = file.metadata()?.len();
+    OldLog { file, size }.each(from, &mut |_, r| {
+        if r.record_type == "state_update" {
+            let id = StateUpdateRecord::decode(&r)?.state_id;
+            if !names.contains(&id) {
+                names.insert(id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Whether anything was written to the store at `new` since its import. Opening and closing it leaves only empty commits.
+fn changed_since(new: &Path, p: &Progress) -> Result<bool> {
+    let mut changed = false;
+    Log::open(new, u64::MAX)?.replay(p.segment, p.off, &[], |frames, _, _| {
+        changed |= !frames.is_empty();
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
 fn end_of(log: &OldLog, size: u64) -> Result<String> {
     let from = size.saturating_sub(1 << 20);
     Ok(blake3::hash(&log.read_at(from, (size - from) as usize)?).to_hex().to_string())
@@ -538,11 +570,13 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     let c: Catalog = serde_json::from_slice(catalog)?;
     let config = StoreConfig { path: new.into(), ..Default::default() };
     let before = if rest { Some(read_progress(new)?) } else { None };
+    if let Some(b) = &before {
+        if changed_since(new, b)? {
+            return Err(bad("the new store was written to since the import, so what the old one got can't follow".into()));
+        }
+    }
     let store = if rest { Store::open(config)? } else { Store::create(config)? };
     let mut inner = store.lock_inner();
-    if before.as_ref().is_some_and(|b| b.last_id != inner.last_id) {
-        return Err(bad("the new store has records of its own since the import, so the old one's can't follow them".into()));
-    }
     inner.log.sync_every(u32::MAX);
     for s in &c.states {
         let strategy = match s.strategy.as_str() {
@@ -634,7 +668,6 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     let p = Progress {
         old_size: size,
         old_end: end_of(&log, size)?,
-        last_id: inner.last_id,
         segment: inner.log.segment(),
         off: inner.log.off,
         ids: ids.into_iter().collect(),

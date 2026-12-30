@@ -164,6 +164,23 @@ fn copy_into(from: &Path, to: &Path) {
 
 /// A writer stopped by a limit on file size, which cuts a write short as a full disk does.
 #[test]
+fn a_sync_after_a_crash_covers_what_the_dead_process_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = open(tmp.path());
+    let mut w = Work::new(3);
+    s.sync().unwrap();
+    for _ in 0..30 {
+        w.step(Some(&s));
+    }
+    let size = tmp.path().join("log-000001").metadata().unwrap().len();
+    assert!(s.synced().1 < size, "premise: some of it isn't synced");
+    s.abandon();
+    let s = open(tmp.path());
+    s.sync().unwrap();
+    assert!(s.synced().1 >= size, "{} of {size} synced", s.synced().1);
+}
+
+#[test]
 fn a_write_cut_short_leaves_every_whole_commit() {
     for (seed, blocks) in [(1u32, 40), (2, 90), (3, 133), (4, 201), (5, 260)] {
         let tmp = tempfile::tempdir().unwrap();

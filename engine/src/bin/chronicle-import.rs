@@ -1,7 +1,19 @@
 //! `chronicle-import <old store> <new store> <catalog.json> [rest]`; run it through `import.mjs`, which makes the catalog.
 
+//! `chronicle-import names <old store> [new store]` prints the names of the states that hold values, as JSON.
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if let (Some("names"), Some(old)) = (a.get(1).map(String::as_str), a.get(2)) {
+        match chronicle::import::names(old.as_ref(), a.get(3).map(AsRef::as_ref)) {
+            Ok(names) => println!("{}", serde_json::to_string(&names).expect("names are text")),
+            Err(e) => {
+                eprintln!("reading the names of the states stopped: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let (Some(old), Some(new), Some(catalog)) = (a.get(1), a.get(2), a.get(3)) else {
         eprintln!("chronicle-import <old store> <new store> <catalog.json> [rest]");
         std::process::exit(2);

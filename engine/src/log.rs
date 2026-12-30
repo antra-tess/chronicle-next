@@ -355,6 +355,8 @@ impl Log {
             if n == last {
                 self.off = good;
                 self.said_to = good;
+                // A process that died may have left these with the system only, so the next sync is a real one.
+                self.unsynced = u32::from(good > self.synced);
             }
         }
         Ok(None)

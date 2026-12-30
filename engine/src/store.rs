@@ -718,6 +718,8 @@ impl Inner {
                 self.branches.insert(b.id.0, b);
             }
             BranchChange::Gone(id) => {
+                // Its records stay in the log under its number, which no other branch may have.
+                self.next_branch = self.next_branch.max(id + 1);
                 if let Some(b) = self.branches.remove(&id) {
                     self.by_name.remove(&b.name);
                 }
