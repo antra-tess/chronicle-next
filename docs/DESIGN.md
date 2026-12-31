@@ -99,6 +99,7 @@ What doesn't come over as it was:
 
 - The first chronicle's own delta snapshots read as whole snapshots, and an update's own time as its record's.
 - A list keeps its items' text but not the spaces between them, and an empty value set on a list reads as `[]`.
+- Some decimals read differently in their last digit: the first chronicle doesn't read every one exactly as it is written, and this does.
 - Field indexes aren't registered in the new store, nor their registrations in the old one. Registering one again builds it.
 - After something that isn't a list replaces one, its length is 0.
 - A blob that is damaged in the old store is left out, with a warning that names it.
