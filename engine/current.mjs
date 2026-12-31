@@ -3,17 +3,21 @@
 // With `quick`, only the length and the newest 20,000 items of long lists.
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { namesIn } from './catalog.mjs';
 
 const [first, second, a, b, how] = process.argv.slice(2);
 const load = (dir) => createRequire(import.meta.url)(path.resolve(dir, 'index.js')).JsStore;
+const names = namesIn(a, b);
 const old = load(first).open({ path: a }), now = load(second).open({ path: b });
 let states = 0, items = 0;
 const bad = [];
 const [x, y] = [old.currentBranch(), now.currentBranch()];
 if (x.name !== y.name || Number(x.head) !== Number(y.head)) bad.push('the branch in use');
-const names = (s) => JSON.stringify(s.listBranches().map((b) => [Number(b.id), b.name, Number(b.head)]).sort((p, q) => p[0] - q[0]));
-if (names(old) !== names(now)) bad.push('the branches');
-for (const { id, strategy } of old.listStates()) {
+const branches = (s) => JSON.stringify(s.listBranches().map((b) => [Number(b.id), b.name, Number(b.head)]).sort((p, q) => p[0] - q[0]));
+if (branches(old) !== branches(now)) bad.push('the branches');
+const registered = old.listStates();
+const others = names.filter((n) => !registered.some((s) => s.id === n)).map((id) => ({ id, strategy: null }));
+for (const { id, strategy } of [...registered, ...others]) {
   const len = old.getStateLen(id);
   states++;
   if (strategy !== 'append_log' || !(len > 5000)) { if (JSON.stringify(old.getStateJson(id)) !== JSON.stringify(now.getStateJson(id))) bad.push(id); continue; }

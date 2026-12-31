@@ -6,9 +6,10 @@
 //! is the last whole value and the operations after it, where a delta snapshot stands for the
 //! operations since the snapshot before it.
 
+use crate::log::Log;
 use crate::error::{Result, StoreError};
 use crate::log::Batch;
-use crate::store::{array_items, frame, Act, BranchChange, Inner, Plain, Said, StateEntry, Store, StoreConfig, Update, Val, Version};
+use crate::store::{array_items, as_tree, frame, Act, BranchChange, Inner, Plain, Said, StateEntry, Store, StoreConfig, Update, Val, Version};
 use crate::tree::{Entry, List};
 use crate::types::*;
 use serde::{Deserialize, Serialize};
@@ -350,15 +351,21 @@ impl Import<'_> {
             }
         };
         let cur = if let Val::List(l) = &version.val { Some(l) } else { None };
+        let files = match u.operation {
+            StateOperation::TreeSet { .. } | StateOperation::TreeRemove { .. } | StateOperation::TreeBatch { .. } => self.inner.files_of(version.id, &version.val)?,
+            _ => Vec::new(),
+        };
         let (mut said, mut p1, mut p2) = (Said::Snapshot, 0, 0);
         let act = match u.operation {
             StateOperation::Append(i) => {
                 said = Said::Append;
+                checked(off, &i)?;
                 let e = self.add(&mut b, s, &i);
                 splice(len, 0, vec![e])
             }
             StateOperation::AppendMany(is) => {
                 (said, p1) = (Said::AppendMany, is.len() as u64);
+                is.iter().try_for_each(|i| checked(off, i))?;
                 let es = is.iter().map(|i| self.add(&mut b, s, i)).collect();
                 splice(len, 0, es)
             }
@@ -368,6 +375,7 @@ impl Import<'_> {
                     return Err(bad(format!("the update at {off} edits item {index} of a list of {len}")));
                 }
                 since.base = since.base.filter(|b| p1 >= *b);
+                checked(off, &new_value)?;
                 let e = self.add(&mut b, s, &new_value);
                 splice(p1, 1, vec![e])
             }
@@ -381,15 +389,15 @@ impl Import<'_> {
             }
             StateOperation::TreeSet { path, entry } => {
                 said = Said::TreeSet;
-                Act::Map(vec![TreeOp::Set { path, entry }])
+                Act::Map(files.into_iter().chain([TreeOp::Set { path, entry }]).collect())
             }
             StateOperation::TreeRemove { path } => {
                 said = Said::TreeRemove;
-                Act::Map(vec![TreeOp::Remove { path }])
+                Act::Map(files.into_iter().chain([TreeOp::Remove { path }]).collect())
             }
             StateOperation::TreeBatch { ops } => {
-                said = Said::TreeBatch;
-                Act::Map(ops)
+                (said, p1) = (Said::TreeBatch, ops.len() as u64);
+                Act::Map(files.into_iter().chain(ops).collect())
             }
             StateOperation::DeltaSnapshot(v) => {
                 let part = array_items(&v)?.unwrap_or_default();
@@ -434,8 +442,7 @@ impl Import<'_> {
                         from = 0;
                     }
                     act
-                } else if kind == "tree" {
-                    let new: TreeState = serde_json::from_slice(&v)?;
+                } else if let (true, Some(new)) = (kind == "tree", as_tree(&v)) {
                     let act = self.remap(&version, &new);
                     if !matches!(version.val, Val::Map(_)) {
                         from = 0;
@@ -444,6 +451,7 @@ impl Import<'_> {
                     act
                 } else {
                     from = 0;
+                    since.tree = serde_json::from_slice(&v).ok().map(Arc::new);
                     let n = array_items(&v).ok().flatten().map_or(0, |i| i.len());
                     Act::Whole(self.inner.store_whole(&mut b, &mut HashMap::new(), &v, false, &HashMap::new())?, n as u64)
                 }
@@ -502,8 +510,12 @@ fn apply_tree(t: &mut TreeState, ops: Vec<TreeOp>) {
 pub struct Progress {
     /// How much of the old log is in, and a hash of the last of it, which names this very log.
     old_size: u64,
-    old_end: String,
-    last_id: u64,
+    old_hash: String,
+    /// A hash of the catalog the import was given, which has the old store's branches and heads.
+    catalog: String,
+    next_branch: u64,
+    /// A hash of the names of the old store's blobs.
+    blobs: String,
     pub segment: usize,
     pub off: u64,
     ids: Vec<(u64, u64)>,
@@ -519,17 +531,99 @@ pub fn read_progress(new: &Path) -> Result<Progress> {
 }
 
 impl Progress {
-    /// Whether the log of the store at `old` is, to its last byte, the one this import read.
-    pub fn is_all_of(&self, old: &Path) -> Result<bool> {
+    /// Whether the store at `old`, whose catalog this is, is the one this import read, and nothing more.
+    pub fn is_all_of(&self, old: &Path, catalog: &[u8]) -> Result<bool> {
         let file = File::open(old.join("records.log"))?;
         let size = file.metadata()?.len();
-        Ok(size == self.old_size && end_of(&OldLog { file, size }, size)? == self.old_end)
+        Ok(size == self.old_size && blake3::hash(catalog).to_hex().as_str() == self.catalog && next_branch(old)? == self.next_branch && names_of_blobs(old)? == self.blobs && hash_of(&OldLog { file, size }, size)? == self.old_hash)
     }
 }
 
-fn end_of(log: &OldLog, size: u64) -> Result<String> {
-    let from = size.saturating_sub(1 << 20);
-    Ok(blake3::hash(&log.read_at(from, (size - from) as usize)?).to_hex().to_string())
+/// The names of the states the old store holds values for, registered or not: those the new one has, where
+/// there is one, and those in what the old log got since.
+pub fn names(old: &Path, new: Option<&Path>) -> Result<std::collections::BTreeSet<String>> {
+    let (mut names, mut from) = (std::collections::BTreeSet::new(), 0);
+    if let Some(new) = new {
+        from = read_progress(new)?.old_size;
+        names.extend(Store::open(StoreConfig { path: new.into(), ..Default::default() })?.state_names());
+    }
+    let file = File::open(old.join("records.log"))?;
+    let size = file.metadata()?.len();
+    OldLog { file, size }.each(from, &mut |_, r| {
+        if r.record_type == "state_update" {
+            let id = StateUpdateRecord::decode(&r)?.state_id;
+            if !names.contains(&id) {
+                names.insert(id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Whether anything was written to the store at `new` since its import. Opening and closing it leaves only empty commits,
+/// and which fields are indexed says nothing of what is stored.
+fn changed_since(new: &Path, p: &Progress) -> Result<bool> {
+    let mut changed = false;
+    Log::open(new, u64::MAX)?.replay(p.segment, p.off, &[], |frames, _| {
+        changed |= frames.iter().any(|(kind, _, _)| *kind != frame::FIELD);
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
+/// Tells one log from another: a hash of all of a small one, and of a piece every 16 MiB and the end of a large one.
+fn hash_of(log: &OldLog, size: u64) -> Result<String> {
+    const STEP: u64 = 16 << 20;
+    let piece = if size > 8 * STEP { 64 << 10 } else { STEP };
+    let mut h = blake3::Hasher::new();
+    for at in (0..size).step_by(STEP as usize).chain([size.saturating_sub(1 << 20)]) {
+        h.update(&log.read_at(at, piece.max(if at + (1 << 20) == size { 1 << 20 } else { 0 }).min(size - at) as usize)?);
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// The folders of the old store's blobs, by the first two digits of what they hold.
+fn shards(old: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let dir = old.join("blobs");
+    let cannot = |p: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("the old store's blobs can't be listed at {}: {e}", p.display()));
+    let mut all = Vec::new();
+    for e in fs::read_dir(&dir).map_err(|e| cannot(&dir, e))? {
+        let p = e?.path();
+        let named = p.file_name().is_some_and(|n| n.len() == 2 && n.to_string_lossy().chars().all(|c| c.is_ascii_hexdigit()));
+        if named || p.is_dir() {
+            fs::read_dir(&p).map_err(|e| cannot(&p, e))?;
+            all.push(p);
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
+fn names_of_blobs(old: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for shard in shards(old)? {
+        let mut names = fs::read_dir(shard)?.map(|f| Ok(f?.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>>>()?;
+        names.retain(|n| n.len() == 64);
+        names.sort();
+        for n in names {
+            h.update(n.as_bytes());
+        }
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// The number the old store will give its next branch: one made and deleted since has left no other trace.
+fn next_branch(old: &Path) -> Result<u64> {
+    let b = fs::read(old.join("branches.bin"))?;
+    let body = b.get(21..).filter(|_| b.starts_with(b"BRI\0\x01")).ok_or_else(|| bad("the old store's branches.bin isn't one this knows".into()))?;
+    Ok(rmp_serde::from_slice::<(serde::de::IgnoredAny, serde::de::IgnoredAny, u64)>(body)?.2)
+}
+
+/// A list's item has to be one JSON value: joined with the others, half of one could pass for another list.
+fn checked(off: u64, item: &[u8]) -> Result<()> {
+    serde_json::from_slice::<serde_json::Value>(item).map_err(|e| bad(format!("the update at {off} puts something into a list that isn't JSON ({e})")))?;
+    Ok(())
 }
 
 /// Imports the store at `old` into a new one at `new`, or with `rest`, what the old one got since
@@ -538,11 +632,13 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     let c: Catalog = serde_json::from_slice(catalog)?;
     let config = StoreConfig { path: new.into(), ..Default::default() };
     let before = if rest { Some(read_progress(new)?) } else { None };
+    if let Some(b) = &before {
+        if changed_since(new, b)? {
+            return Err(bad("the new store was written to since the import, so what the old one got can't follow".into()));
+        }
+    }
     let store = if rest { Store::open(config)? } else { Store::create(config)? };
     let mut inner = store.lock_inner();
-    if before.as_ref().is_some_and(|b| b.last_id != inner.last_id) {
-        return Err(bad("the new store has records of its own since the import, so the old one's can't follow them".into()));
-    }
     inner.log.sync_every(u32::MAX);
     for s in &c.states {
         let strategy = match s.strategy.as_str() {
@@ -572,11 +668,18 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     let log = OldLog { file: im.old.file.try_clone()?, size };
     let from = before.as_ref().map_or(0, |b| b.old_size);
     if let Some(b) = before {
-        if size < b.old_size || end_of(&log, b.old_size)? != b.old_end {
+        if size < b.old_size || hash_of(&log, b.old_size)? != b.old_hash {
             return Err(bad(format!("{} doesn't go on from the log that was imported", old.display())));
         }
         im.ids = b.ids.into_iter().collect();
         im.since = b.since.into_iter().map(|(b, s, id, base, unreadable)| ((b, s), Since { id, base, tree: None, unreadable })).collect();
+    }
+    // A number never goes to another branch, so one that has isn't of this store.
+    for b in &c.branches {
+        let ours = b.id.parse().ok().and_then(|id: u64| im.inner.branches.get(&id));
+        if rest && ours.is_some_and(|o| o.name != b.name || o.created.0 != b.created) {
+            return Err(bad(format!("{} has another branch {} than the store that was imported, so it isn't that one", old.display(), b.id)));
+        }
     }
     log.each(from, &mut |off, r| {
         im.sum.records += 1;
@@ -624,43 +727,51 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
         }
         inner.branch_change(&BranchChange::Made(made, h))?;
     }
+    let next = next_branch(old)?;
+    if next > inner.next_branch {
+        inner.branch_change(&BranchChange::Gone(next - 1))?;
+    }
     let current = *inner.by_name.get(&c.current).ok_or_else(|| bad(format!("no branch '{}'", c.current)))?;
     inner.branch_change(&BranchChange::Current(current))?;
     say(&format!("records done: {} in {:.2} GB", sum.records, inner.log.size() as f64 / 1e9));
     drop(inner);
-    blobs(&old.join("blobs"), &store, &mut sum, say)?;
+    blobs(old, &store, &mut sum, say)?;
     store.sync()?;
     let inner = store.lock_inner();
     let p = Progress {
         old_size: size,
-        old_end: end_of(&log, size)?,
-        last_id: inner.last_id,
+        old_hash: hash_of(&log, size)?,
+        catalog: blake3::hash(catalog).to_hex().to_string(),
+        next_branch: next,
+        blobs: names_of_blobs(old)?,
         segment: inner.log.segment(),
         off: inner.log.off,
         ids: ids.into_iter().collect(),
         since: since.into_iter().map(|((b, s), x)| (b, s, x.id, x.base, x.unreadable)).collect(),
     };
-    fs::write(progress_file(new), rmp_serde::to_vec(&p)?)?;
+    // Only here is it said what of the store came from the import, so it has to be as safe as the store.
+    let (at, staged) = (progress_file(new), new.join("import.progress.new"));
+    let mut f = File::create(&staged)?;
+    std::io::Write::write_all(&mut f, &rmp_serde::to_vec(&p)?)?;
+    f.sync_all()?;
+    fs::rename(&staged, &at)?;
+    #[cfg(unix)]
+    File::open(new)?.sync_all()?;
     drop(inner);
     Ok(sum)
 }
 
-fn blobs(dir: &Path, store: &Store, sum: &mut Summary, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn blobs(old: &Path, store: &Store, sum: &mut Summary, say: &mut dyn FnMut(&str)) -> Result<()> {
     let read = |name: &str| -> Option<(String, u8, Vec<u8>)> {
-        let b = fs::read(dir.join(&name[..2]).join(name)).ok()?;
+        let b = fs::read(old.join("blobs").join(&name[..2]).join(name)).ok()?;
         if b.len() < 19 || &b[..4] != b"BLB\0" {
             return None;
         }
         let k = u16_at(&b, 5);
         Some((String::from_utf8(b.get(7..7 + k)?.to_vec()).ok()?, b[4], b.get(7 + k..b.len() - 4)?.to_vec()))
     };
-    let Ok(shards) = fs::read_dir(dir) else { return Ok(()) };
-    for shard in shards {
-        let shard = shard?;
-        if !shard.file_type()?.is_dir() {
-            continue;
-        }
-        for f in fs::read_dir(shard.path())? {
+    for shard in shards(old)? {
+        for f in fs::read_dir(shard)? {
             let name = f?.file_name().to_string_lossy().into_owned();
             let Ok(hash) = Hash::from_hex(&name) else { continue };
             if store.blob_len(&hash)?.is_some() {

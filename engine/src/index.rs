@@ -61,6 +61,8 @@ pub(crate) struct Position {
     pub off: u64,
     pub last_id: u64,
     pub commits: u64,
+    /// A hash of the log up to here, so that an index is only ever used with its own.
+    pub chain: u64,
     pub catalog: Vec<u8>,
 }
 
@@ -76,6 +78,18 @@ fn sealed(mut b: Vec<u8>) -> Vec<u8> {
 fn unseal(b: &[u8]) -> Result<&[u8]> {
     let (body, sum) = b.split_at_checked(b.len().wrapping_sub(4)).ok_or_else(damaged)?;
     if crc32fast::hash(body).to_le_bytes() == sum { Ok(body) } else { Err(damaged()) }
+}
+
+/// The same with a name in the sum, so that it's only read under that one.
+fn sealed_as(name: &str, mut b: Vec<u8>) -> Vec<u8> {
+    let sum = crc32fast::hash(&[name.as_bytes(), &b].concat());
+    b.extend_from_slice(&sum.to_le_bytes());
+    b
+}
+
+fn unseal_as<'a>(name: &str, b: &'a [u8]) -> Result<&'a [u8]> {
+    let (body, sum) = b.split_at_checked(b.len().wrapping_sub(4)).ok_or_else(damaged)?;
+    if crc32fast::hash(&[name.as_bytes(), body].concat()).to_le_bytes() == sum { Ok(body) } else { Err(damaged()) }
 }
 
 fn damaged() -> StoreError {
@@ -110,13 +124,14 @@ impl Index {
         let read = || -> Result<(Connection, Position, [u64; 3])> {
             let c = Self::connect(&self.path)?;
             let (p, sum, n) = c
-                .query_row("select segment,off,last_id,commits,catalog,next_node,blob_count,blob_bytes,sum from meta", [], |r| {
+                .query_row("select segment,off,last_id,commits,catalog,next_node,blob_count,blob_bytes,sum,chain from meta", [], |r| {
                     Ok((
                         Position {
                             segment: r.get::<_, i64>(0)? as usize,
                             off: r.get::<_, i64>(1)? as u64,
                             last_id: r.get::<_, i64>(2)? as u64,
                             commits: r.get::<_, i64>(3)? as u64,
+                            chain: r.get::<_, i64>(9)? as u64,
                             catalog: r.get(4)?,
                         },
                         r.get::<_, i64>(8)?,
@@ -160,7 +175,7 @@ impl Index {
         let c = Connection::open(path).map_err(db)?;
         c.execute_batch(
             "pragma page_size=8192; pragma journal_mode=wal; pragma synchronous=normal; pragma cache_size=-32768;
-             create table if not exists meta(k integer primary key,segment int,off int,last_id int,commits int,catalog blob,next_node int,blob_count int,blob_bytes int,sum int);
+             create table if not exists meta(k integer primary key,segment int,off int,last_id int,commits int,catalog blob,next_node int,blob_count int,blob_bytes int,sum int,chain int);
              create table if not exists rec(id integer primary key,b int,seq int,t int,s int,loc int,prev int);
              create index if not exists rec_bs on rec(b,s,seq);
              create index if not exists rec_b on rec(b,seq);
@@ -186,7 +201,7 @@ impl Index {
         if replace {
             tx.execute("delete from derived where name=?", [name]).map_err(db)?;
         }
-        tx.execute("insert into derived(name,d) values(?,?)", params![name, sealed(crate::codec::pack(data))]).map_err(db)?;
+        tx.execute("insert into derived(name,d) values(?,?)", params![name, sealed_as(name, crate::codec::pack(data))]).map_err(db)?;
         tx.commit().map_err(db)
     }
 
@@ -195,7 +210,7 @@ impl Index {
         let Some(c) = &self.db else { return Ok(vec![]) };
         let mut q = c.prepare_cached("select d from derived where name=? order by n").map_err(db)?;
         let rows = q.query_map([name], |r| r.get::<_, Vec<u8>>(0)).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
-        Ok(rows.into_iter().map(|d| crate::codec::unpack(unseal(&d)?)).collect::<Result<Vec<_>>>().unwrap_or_default())
+        Ok(rows.into_iter().map(|d| crate::codec::unpack(unseal_as(name, &d)?)).collect::<Result<Vec<_>>>().unwrap_or_default())
     }
 
     pub fn due(&self, rows: usize) -> bool {
@@ -242,7 +257,7 @@ impl Index {
                 for (h, b) in &p.blobs {
                     q.execute(params![&h[..], b.kind, b.len as i64, b.loc as i64])?;
                 }
-                tx.prepare_cached("insert or replace into meta values(0,?,?,?,?,?,?,?,?,?)")?.execute(params![
+                tx.prepare_cached("insert or replace into meta values(0,?,?,?,?,?,?,?,?,?,?)")?.execute(params![
                     at.segment as i64,
                     at.off as i64,
                     at.last_id as i64,
@@ -251,7 +266,8 @@ impl Index {
                     self.next_node as i64,
                     self.blob_count as i64,
                     self.blob_bytes as i64,
-                    i64::from(crc32fast::hash(&at.catalog))
+                    i64::from(crc32fast::hash(&at.catalog)),
+                    at.chain as i64
                 ])?;
             }
             tx.commit()
@@ -287,6 +303,14 @@ impl Index {
             return Ok(Some(id));
         }
         self.one("select id from rec where b=? and s=? and seq<=? and t=0 order by seq desc limit 1", &[branch as i64, i64::from(state), seq.min(i64::MAX as u64) as i64])
+    }
+
+    /// The next update of a state on one branch after a sequence.
+    pub fn update_after(&self, branch: u64, state: u32, seq: u64) -> Result<Option<u64>> {
+        if let Some(id) = self.one("select id from rec where b=? and s=? and seq>? and t=0 order by seq limit 1", &[branch as i64, i64::from(state), seq.min(i64::MAX as u64) as i64])? {
+            return Ok(Some(id));
+        }
+        Ok(self.pending.rows.iter().find(|(_, r)| r.branch == branch && r.state == state && r.kind == 0 && r.seq > seq).map(|(id, _)| *id))
     }
 
     /// The oldest update of a state on one branch.

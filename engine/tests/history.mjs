@@ -34,6 +34,9 @@ export function history(seed, dir) {
       else if (x < 96) { const all = s.listBranches().filter((b) => b.name !== 'main' && b.id !== s.currentBranch().id); if (all.length > 2) s.deleteBranch(all[rand(all.length)].name); }
       else if (x < 97) { s.close(); s = Lib.open({ path: dir }); }
       else if (x < 98) s.compactState(st);
+      // Names nobody registered hold values too.
+      else if (x < 99) s.setStateJson('loose', { v: n++ });
+      else s.appendToStateJson('loose list', item());
       if (rand(12) === 0) moments.push([s.currentBranch().name, s.currentSequence()]);
     }
     s.close();
@@ -46,11 +49,13 @@ const branches = (s, times) => s.listBranches().map((b) => ({ ...b, ...(times ? 
 
 /** Everything two stores say, compared; without `times` for what was written at another time. */
 export function compare(old, now, what, { moments, blobs }, times = true) {
-  const states = ['list', 'other', 'value', 'tree'];
+  const states = ['list', 'other', 'value', 'tree', 'loose', 'loose list'];
   assert.equal(now.currentBranch().name, old.currentBranch().name, what);
   assert.deepEqual(branches(now, times), branches(old, times), `${what}: branches`);
   for (const b of old.listBranches()) {
     const [o, k] = [old.view(b.name), now.view(b.name)];
+    const mine = (s) => s.query({}).map((r) => [Number(r.id), Number(r.sequence), r.recordType]);
+    assert.deepEqual(mine(k), mine(o), `${what}: the records of ${b.name}`);
     for (const st of states) {
       assert.equal(JSON.stringify(k.getStateJson(st)), JSON.stringify(o.getStateJson(st)), `${what}: ${st} on ${b.name}, to the letter`);
       // The first chronicle goes on giving a list's length after something else replaced it.

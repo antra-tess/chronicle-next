@@ -181,3 +181,283 @@ fn a_store_without_its_log_is_refused_and_left_alone() {
     let s = Store::open_or_create(StoreConfig { path: new, ..Default::default() }).unwrap();
     assert_eq!(s.list_branches().len(), 1);
 }
+
+fn list(s: &Store, items: &str) {
+    s.update_state_on(BranchId(1), "l", StateOperation::Set(items.as_bytes().to_vec())).unwrap();
+}
+
+fn with_list(dir: &Path) -> Store {
+    let s = open(dir);
+    s.register_state(StateRegistration { id: "l".into(), strategy: StateStrategy::AppendLog { delta_snapshot_every: 50, full_snapshot_every: 10 }, initial_value: None }).unwrap();
+    s
+}
+
+/// Whatever becomes of a frame's type, it is never taken for another.
+#[test]
+fn a_changed_type_never_hides_a_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = with_list(&dir);
+    s.append_on(BranchId(1), RecordInput::raw("r", b"first".to_vec())).unwrap();
+    s.append_on(BranchId(1), RecordInput::raw("r", b"second".to_vec())).unwrap();
+    list(&s, "[1,2,3]");
+    s.create_branch("b", None).unwrap();
+    drop(s);
+    let whole = std::fs::read(log(&dir, 1)).unwrap();
+    let mut at = 0;
+    while at < whole.len() {
+        for change in 1..=255u8 {
+            let mut b = whole.clone();
+            b[at + 8] ^= change;
+            std::fs::write(log(&dir, 1), &b).unwrap();
+            no_index(&dir);
+            let r = Store::open(StoreConfig { path: dir.clone(), ..Default::default() });
+            if at + 9 + 28 == whole.len() {
+                // The last commit only says that all before it is on the disk.
+                assert_eq!(r.unwrap().stats().unwrap().record_count, 3);
+                continue;
+            }
+            assert!(r.is_err(), "the type at {at} changed by {change:#x} went unnoticed");
+            assert_eq!(std::fs::read(log(&dir, 1)).unwrap(), b, "and nothing was written");
+        }
+        at += 9 + u32::from_le_bytes(whole[at..at + 4].try_into().unwrap()) as usize;
+    }
+}
+
+/// What a sync covered is never cut off, though the process died right after it.
+#[test]
+fn damage_to_what_was_synced_is_refused_after_a_crash() {
+    for (indexed, reopened) in [(false, false), (true, false), (false, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("s");
+        let s = with_list(&dir);
+        if indexed {
+            for i in 0..900 {
+                s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+            }
+        }
+        s.append_on(BranchId(1), RecordInput::raw("r", b"a record to spoil".to_vec())).unwrap();
+        s.append_on(BranchId(1), RecordInput::raw("r", b"another".to_vec())).unwrap();
+        s.sync().unwrap();
+        s.abandon();
+        if reopened {
+            drop(open(&dir));
+        }
+        spoil(&dir, b"a record to spoil");
+        no_index(&dir);
+        let before = std::fs::read(log(&dir, 1)).unwrap();
+        assert!(Store::open(StoreConfig { path: dir.clone(), ..Default::default() }).is_err());
+        assert_eq!(std::fs::read(log(&dir, 1)).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_list_set_again_leaves_nothing_on_a_damaged_item() {
+    for (rebuilt, read_first) in [(false, true), (true, true), (false, false), (true, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("s");
+        let s = with_list(&dir);
+        let long = "an item to spoil".repeat(4);
+        list(&s, &format!("[\"{long}\",\"b\",\"c\"]"));
+        for i in 0..900 {
+            s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+        }
+        drop(s);
+        spoil(&dir, b"an item to spoil");
+        if rebuilt {
+            no_index(&dir);
+        }
+        if !read_first {
+            let s = open(&dir);
+            let good = format!("[\"{long}\",\"y\",\"c\"]");
+            list(&s, &good);
+            assert_eq!(s.get_state_on(BranchId(1), "l").unwrap().unwrap(), good.as_bytes());
+            continue;
+        }
+        let s = open(&dir);
+        assert!(s.get_state_on(BranchId(1), "l").is_err());
+        assert_eq!(s.recovery().map_or(0, |r| r.damaged_content), u64::from(rebuilt));
+        let count = s.stats().unwrap().record_count;
+        assert!(s.compact_state_on(BranchId(1), "l").is_err());
+        assert_eq!(s.stats().unwrap().record_count, count, "what failed left nothing");
+        let good = format!("[\"{long}\",\"x\",\"c\"]");
+        list(&s, &good);
+        assert_eq!(s.get_state_on(BranchId(1), "l").unwrap().unwrap(), good.as_bytes());
+        drop(s);
+        let s = open(&dir);
+        assert_eq!(s.get_state_on(BranchId(1), "l").unwrap().unwrap(), good.as_bytes());
+        assert_eq!(s.recovery().map_or(0, |r| r.damaged_content), u64::from(rebuilt), "the index remembers it");
+    }
+}
+
+/// In one session: a piece that was fine when it was written and then isn't.
+#[test]
+fn a_failed_read_ends_the_trust_in_a_piece() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = open(&dir);
+    let bytes = noise(7, 5000);
+    let h = s.store_blob(&bytes, "image/png").unwrap();
+    s.sync().unwrap();
+    spoil(&dir, &bytes[2000..2040]);
+    assert!(s.get_blob(&h).is_err());
+    s.store_blob(&bytes, "image/png").unwrap();
+    assert_eq!(s.get_blob(&h).unwrap().unwrap().content, bytes);
+}
+
+/// Two stores that came from one and went on alike in size aren't taken for each other.
+#[test]
+fn an_index_is_only_used_with_its_own_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let s = open(&base);
+    for i in 0..900 {
+        s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+    }
+    drop(s);
+    let made: Vec<_> = ["left", "rite"]
+        .into_iter()
+        .map(|name| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for f in std::fs::read_dir(&base).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+            }
+            let s = open(&dir);
+            s.create_branch(name, None).unwrap();
+            s.append_on(BranchId(2), RecordInput::raw(name, b"x".to_vec())).unwrap();
+            drop(s);
+            dir
+        })
+        .collect();
+    no_index(&made[1]);
+    std::fs::copy(made[0].join("index.db"), made[1].join("index.db")).unwrap();
+    let s = open(&made[1]);
+    assert!(s.list_branches().iter().any(|b| b.name == "rite"));
+    assert!(!s.list_branches().iter().any(|b| b.name == "left"));
+}
+
+/// A refused open leaves the next one just as well informed.
+#[test]
+fn a_refused_open_is_refused_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = open(&dir);
+    for i in 0..900 {
+        s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+    }
+    s.put_derived("d", b"x", true).unwrap();
+    s.abandon();
+    let mut b = std::fs::read(log(&dir, 1)).unwrap();
+    let end = b.len() - 3;
+    b[end] ^= 1;
+    std::fs::write(log(&dir, 1), &b).unwrap();
+    for _ in 0..3 {
+        assert!(Store::open(StoreConfig { path: dir.clone(), ..Default::default() }).is_err());
+        assert_eq!(std::fs::read(log(&dir, 1)).unwrap(), b);
+    }
+    b[end] ^= 1;
+    std::fs::write(log(&dir, 1), &b).unwrap();
+    assert_eq!(open(&dir).stats().unwrap().record_count, 900);
+    assert!(!dir.join("index.known").exists());
+}
+
+/// A damaged checksum of a piece of content costs that piece, not what came after it.
+#[test]
+fn a_damaged_checksum_costs_its_piece_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = with_list(&dir);
+    list(&s, "[\"an item whose checksum goes\",2]");
+    s.append_on(BranchId(1), RecordInput::raw("r", b"after".to_vec())).unwrap();
+    drop(s);
+    let mut b = std::fs::read(log(&dir, 1)).unwrap();
+    let what = b"\"an item whose checksum goes\"";
+    // The payload starts with a byte that says how it is packed.
+    let at = b.windows(what.len()).position(|w| w == what).unwrap() - 1;
+    b[at - 4] ^= 1;
+    std::fs::write(log(&dir, 1), b).unwrap();
+    no_index(&dir);
+    let s = open(&dir);
+    assert_eq!((s.stats().unwrap().record_count, s.recovery().unwrap().damaged_content), (2, 1));
+}
+
+/// Damage found by a rebuild is still known after one that was cut short.
+#[test]
+fn a_rebuild_cut_short_forgets_no_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = with_list(&dir);
+    list(&s, "[\"an item to spoil\",2]");
+    for i in 0..9000 {
+        s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+    }
+    drop(s);
+    spoil(&dir, b"an item to spoil");
+    no_index(&dir);
+    for _ in 0..3 {
+        let s = open(&dir);
+        assert!(dir.join("index.db").exists(), "premise: the rebuild saves its index on the way");
+        assert_eq!(s.recovery().unwrap().damaged_content, 1);
+        s.abandon();
+    }
+}
+
+/// What the index says of the past is held against the log before anything is built on it.
+#[test]
+fn a_changed_row_of_the_index_is_found_out() {
+    for change in ["seq=2 where id=3", "seq=9 where id=2", "b=2 where id=3", "seq=1 where id=2", "b=1 where id=5", "s=1 where id=2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("s");
+        let s = open(&dir);
+        s.create_branch("other", None).unwrap();
+        for (branch, n) in [(1, 1), (1, 2), (1, 3), (2, 7), (2, 8), (2, 9)] {
+            s.update_state_on(BranchId(branch), "v", StateOperation::Set(n.to_string().into_bytes())).unwrap();
+        }
+        s.update_state_on(BranchId(2), "w", StateOperation::Set(b"0".to_vec())).unwrap();
+        s.put_derived("one", b"1", true).unwrap();
+        s.put_derived("two", b"2", true).unwrap();
+        drop(s);
+        let c = rusqlite::Connection::open(dir.join("index.db")).unwrap();
+        assert_eq!(c.execute(&format!("update rec set {change}"), []).unwrap(), 1);
+        c.execute("update derived set name='two' where name='one'", []).unwrap();
+        drop(c);
+        let s = open(&dir);
+        let mut made = vec![];
+        for (branch, name, right) in [(1, "main", b"2"), (2, "other", b"8")] {
+            if let Ok(v) = s.get_state_at_on(BranchId(branch), "v", Sequence(2)) {
+                assert_eq!(v.unwrap(), right, "{change}: {name} at 2");
+            }
+            if let Ok(b) = s.create_branch_at(&format!("from {name}"), name, Sequence(2)) {
+                made.push((b.id, right));
+            }
+        }
+        assert!(s.get_derived("two").unwrap().is_empty(), "it can be derived again");
+        drop(s);
+        no_index(&dir);
+        let s = open(&dir);
+        for (id, right) in made {
+            assert_eq!(s.get_state_on(id, "v").unwrap().unwrap(), right, "{change}: branch {} for good", id.0);
+        }
+    }
+}
+
+/// Stores that differ in a blob only have different logs too.
+#[test]
+fn an_index_of_other_blobs_is_not_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = [1, 2].map(|seed| {
+        let dir = tmp.path().join(seed.to_string());
+        let s = open(&dir);
+        let h = s.store_blob(&noise(seed, 4096), "image/png").unwrap();
+        s.put_derived("d", &[seed], true).unwrap();
+        drop(s);
+        (dir, h)
+    });
+    no_index(&b.0);
+    std::fs::copy(a.0.join("index.db"), b.0.join("index.db")).unwrap();
+    let s = open(&b.0);
+    assert!(s.get_blob(&b.1).unwrap().is_some() && s.get_blob(&a.1).unwrap().is_none());
+    assert!(s.get_derived("d").unwrap().is_empty());
+}

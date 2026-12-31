@@ -10,7 +10,10 @@ const load = (dir) => createRequire(import.meta.url)(path.resolve(dir, 'index.js
 const old = load(first).open({ path: from }), now = load(second).open({ path: to });
 const t0 = performance.now(), say = (...a) => console.log(`${((performance.now() - t0) / 1e3).toFixed(0)}s`, ...a);
 // To the letter, field order too: a reader may send what it reads on as it is.
-const alike = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+// But the first chronicle reads some decimals off in their last digit, which are counted apart.
+let decimals = 0;
+const near = (x) => JSON.stringify(x, (_, v) => (typeof v === 'number' && !Number.isInteger(v) ? Number(v.toPrecision(15)) : v));
+const alike = (x, y) => JSON.stringify(x) === JSON.stringify(y) || (near(x) === near(y) && ++decimals > 0);
 const same = (x, y) => {
   if (Array.isArray(x) && Array.isArray(y)) { if (x.length !== y.length) return `${x.length} items there, ${y.length} here`; for (let i = 0; i < x.length; i++) if (!alike(x[i], y[i])) return `item ${i}`; return ''; }
   return alike(x, y) ? '' : 'value';
@@ -36,4 +39,5 @@ const [os, ns] = [old.stats(), now.stats()]; say('stats', JSON.stringify(os), JS
 const names = new Set(); for (const s of S) { const b = old.getState(s); if (b && b.length < 700e6) for (let i = 0; i < b.length; i += 50e6) for (const m of b.subarray(i, i + 50e6 + 200).toString('latin1').matchAll(/"hash":"([0-9a-f]{64})"/g)) names.add(m[1]); }
 let blobs = 0; const lost = []; for (const h of names) { const [a] = read(() => old.getBlob(h)), [b] = read(() => now.getBlob(h)); if (!a) { if (b) lost.push([h, 'only here']); continue; } blobs++; if (!b || createHash('sha256').update(b).digest('hex') !== h || !a.equals(b)) lost.push(h); }
 say('blobs the current branch names', blobs, 'different', lost.length); old.close(); now.close();
+say('read alike but for the last digit of a decimal', decimals);
 process.exitCode = bad.length + past.length + wrong.length + lost.length ? 1 : 0;
