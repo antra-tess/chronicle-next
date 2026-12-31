@@ -70,7 +70,7 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
     fs.rmSync(to, { recursive: true });
     assert.ok(run('import.mjs', from, to).ok);
     s = New.open({ path: to });
-    s.registerStateFieldIndex('list', '/x', 'String');
+    s.registerStateFieldIndex('list', '/x', 'string');
     s.close();
     assert.ok(run('import.mjs', from, to, 'rest').ok, 'opening it changes nothing, nor does indexing a field');
     s = New.open({ path: to });
