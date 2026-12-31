@@ -24,7 +24,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const MAGIC: &[u8; 4] = b"RST\0";
 /// Versions 1 and 2 are the first chronicle's.
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 const MAIN: &str = "main";
 /// Content up to this size stays in its record; more is stored as chunks.
 const INLINE: usize = 2048;
@@ -957,19 +957,11 @@ impl Inner {
 
     /// The version a state had when its branch stood at a sequence.
     fn version_at(&self, branch: u64, state: u32, at: u64) -> Result<Option<u64>> {
-        let found = self.find_version(branch, state, at)?;
-        if let Some(id) = found {
-            // A branch may be built on it for good, so the log has to say the same as the index.
-            self.update(id)?;
-        }
-        Ok(found)
-    }
-
-    fn find_version(&self, branch: u64, state: u32, at: u64) -> Result<Option<u64>> {
         let Some(h) = self.heads.get(&branch).and_then(|h| h.get(&state)) else { return Ok(None) };
         let mut id = h.id;
         loop {
-            let row = self.index.row(id)?.ok_or_else(|| StoreError::Corruption(format!("no record {id}, which a branch's state is at")))?;
+            // From the log, not the index: a branch may be built on the answer for good.
+            let row = self.update(id)?;
             if row.seq <= at {
                 return Ok(Some(id));
             }
@@ -977,6 +969,12 @@ impl Inner {
             if let Some(found) = self.index.update_at(row.branch, state, at, id)? {
                 let since = jump.map_or(0, |j| j.0);
                 if since == 0 || self.index.row(found)?.is_some_and(|r| r.seq >= since) {
+                    // The log has to say so too: the next version is a later one, and came from this.
+                    let was = self.update(found)?;
+                    let next = self.index.update_after(row.branch, state, was.seq)?.map(|n| self.update(n)).transpose()?;
+                    if was.seq > at || !next.is_some_and(|n| n.seq > at && n.prev == found) {
+                        return Err(StoreError::Corruption(format!("the index has record {found} for a state at sequence {at}, and the log doesn't. Delete index.db, and the next open rebuilds it from the log")));
+                    }
                     return Ok(Some(found));
                 }
             }
@@ -1478,7 +1476,7 @@ impl Store {
         match b.strip_prefix(MAGIC) {
             None => Err(StoreError::InvalidFormat(format!("{} isn't a Chronicle store's MANIFEST", manifest.display()))),
             Some([VERSION, ..]) => Ok(()),
-            Some([3, ..]) => Err(StoreError::InvalidFormat(format!("{} was written by a trial version of this store; import it again from the first chronicle's", path.display()))),
+            Some([3 | 4, ..]) => Err(StoreError::InvalidFormat(format!("{} was written by a trial version of this store; import it again from the first chronicle's", path.display()))),
             Some([1 | 2, ..]) => Err(StoreError::InvalidFormat(format!("{} was written by an earlier chronicle; import it into a new store first", path.display()))),
             Some(_) => Err(StoreError::InvalidFormat(format!("Unsupported store version in {}", manifest.display()))),
         }

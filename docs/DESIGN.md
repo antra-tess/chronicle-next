@@ -23,7 +23,7 @@ A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the ty
 | 4 UPDATE | a state's new version: id, branch, sequence, time, state, the version it changes, and how |
 | 5 BRANCH | a branch made (with the version of each state it starts from), deleted, or made current |
 | 6 BLOB | sha256, type, length, the chunks it is made of |
-| 7 COMMIT | the last record id, the number of frames, how much of the file was synced by then, and a hash of the type, length and (but for content) checksum of every frame before it; ends every commit |
+| 7 COMMIT | the last record id, the number of frames, how much of the file was synced by then, and a hash of the type, length and checksum of every frame before it; ends every commit |
 | 8 STATE | a state's number, name and strategy |
 | 9 FIELD | a field index registered on a state |
 
@@ -71,7 +71,7 @@ A crash or power cut can leave the newest log file with a broken end; damage can
 
 `sync` and closing add an empty commit after the sync, so that what was written before it is known to have been synced; what the index covers is known to be too. The hash in COMMIT is kept with the index as well: an index is only used with the log it was made from. Content that a replay finds damaged is counted in `recovery().damagedContent`, now and at every later open; a blob whose own record is damaged reads as one that was never stored once the index is rebuilt. Storing a blob again, or saving a value, puts nothing on a damaged piece: what is reused is read back once first, chunks and list items alike, and written again if it can't be. A refused open keeps what the index knew to be synced in `index.known`, so that the next one refuses too.
 
-An open with an index doesn't read the log before it: damage there shows when what it hit is read. To check a whole store, close it, copy it, delete the copy's `index.db`, open that and look at `recovery()`. The index's rows aren't checksummed; what a branch is built on is held against the log first. If the index is in doubt, delete it.
+An open with an index doesn't read the log before it: damage there shows when what it hit is read. To check a whole store, close it, copy it, delete the copy's `index.db`, open that and look at `recovery()`. The index's rows aren't checksummed; where a state stood in the past is held against the log, since a branch may be built on it. If the index is in doubt, delete it.
 
 ## Additions to the API
 

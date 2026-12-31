@@ -113,14 +113,11 @@ impl Said {
     }
 }
 
-/// What the chain takes of a frame: its type and length, and its checksum, but not a piece of content's,
-/// which may be what is damaged.
-fn told(frames: &mut Vec<u8>, header: &[u8]) {
+/// What the chain takes of a frame: its length, type and checksum.
+fn told(frames: &mut Vec<u8>, header: &[u8], sum: [u8; 4]) {
     frames.extend_from_slice(&header[..4]);
     frames.push(header[8]);
-    if !CONTENT.contains(&header[8]) {
-        frames.extend_from_slice(&header[4..8]);
-    }
+    frames.extend_from_slice(&sum);
 }
 
 /// The chain after one more commit of these frames.
@@ -280,7 +277,8 @@ impl Log {
         let mut frames = Vec::with_capacity(batch.frames as usize * 9);
         let mut at = 0;
         while at < batch.buf.len() {
-            told(&mut frames, &batch.buf[at..at + FRAME]);
+            let header = &batch.buf[at..at + FRAME];
+            told(&mut frames, header, header[4..8].try_into().expect("four bytes"));
             at += FRAME + u32::from_le_bytes(batch.buf[at..at + 4].try_into().expect("four bytes")) as usize;
         }
         let chain = link(self.chain, &frames);
@@ -362,6 +360,8 @@ impl Log {
             let mut settled: Option<u64> = (n < last).then_some(u64::MAX);
             let mut left_out: Vec<Loc> = Vec::new();
             let mut seen: Vec<u8> = Vec::new();
+            // The same, if it was a damaged piece's checksum that changed and not the piece.
+            let mut or_so: Vec<u8> = Vec::new();
             loop {
                 let have = |win: &Vec<u8>, at: u64, n: usize| at + n as u64 <= win_at + win.len() as u64;
                 let mut need = FRAME;
@@ -384,7 +384,9 @@ impl Log {
                 let i = (pos - win_at) as usize;
                 let kind = win[i + 8];
                 let payload = &win[i + FRAME..i + need];
-                if u32::from_le_bytes(win[i + 4..i + 8].try_into().expect("four bytes")) != crc(kind, payload) {
+                let sum: [u8; 4] = win[i + 4..i + 8].try_into().expect("four bytes");
+                let found = crc(kind, payload).to_le_bytes();
+                if sum != found {
                     let known = match settled {
                         Some(k) => k,
                         None => *settled.insert(self.synced_past(n, pos)?),
@@ -394,24 +396,26 @@ impl Log {
                     }
                     tracing::warn!(segment = n, at = pos, "a damaged piece of content in the log was left out; what needs it can't be read");
                     left_out.push((n as u64) << 32 | pos);
-                    told(&mut seen, &win[i..i + FRAME]);
+                    told(&mut seen, &win[i..i + FRAME], sum);
+                    told(&mut or_so, &win[i..i + FRAME], found);
                     pos += need as u64;
                     continue;
                 }
                 pos += need as u64;
                 if kind != COMMIT {
-                    told(&mut seen, &win[i..i + FRAME]);
+                    told(&mut seen, &win[i..i + FRAME], sum);
+                    told(&mut or_so, &win[i..i + FRAME], sum);
                     frames.push((kind, pos - need as u64, need - FRAME));
                     continue;
                 }
-                let chain = link(self.chain, &seen);
-                let Some(commit) = Said::read(payload).filter(|c| c.frames == frames.len() + left_out.len() && c.chain == chain) else {
+                let Some(commit) = Said::read(payload).filter(|c| c.frames == frames.len() + left_out.len() && [&seen, &or_so].iter().any(|s| link(self.chain, s) == c.chain)) else {
                     pos -= need as u64;
                     break;
                 };
                 said = commit.frames == 0 && commit.synced == pos - need as u64;
-                self.chain = chain;
+                self.chain = commit.chain;
                 seen.clear();
+                or_so.clear();
                 let view: Vec<(u8, Loc, &[u8])> = frames
                     .iter()
                     .map(|&(k, at, len)| {
@@ -419,7 +423,7 @@ impl Log {
                         (k, (n as u64) << 32 | at, &win[i..i + len])
                     })
                     .collect();
-                each(&view, &Whole { segment: n, end: pos, last_id: commit.last_id, chain, left_out: &left_out })?;
+                each(&view, &Whole { segment: n, end: pos, last_id: commit.last_id, chain: commit.chain, left_out: &left_out })?;
                 left_out.clear();
                 frames.clear();
                 good = pos;

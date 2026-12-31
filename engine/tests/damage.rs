@@ -404,27 +404,60 @@ fn a_rebuild_cut_short_forgets_no_damage() {
     }
 }
 
-/// What the index says of a record is held against the record before anything is built on it.
+/// What the index says of the past is held against the log before anything is built on it.
 #[test]
 fn a_changed_row_of_the_index_is_found_out() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("s");
-    let s = open(&dir);
-    for i in 1..=3 {
-        s.update_state_on(BranchId(1), "v", StateOperation::Set(i.to_string().into_bytes())).unwrap();
+    for change in ["seq=2 where id=3", "seq=9 where id=2", "b=2 where id=3", "seq=1 where id=2", "b=1 where id=5", "s=1 where id=2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("s");
+        let s = open(&dir);
+        s.create_branch("other", None).unwrap();
+        for (branch, n) in [(1, 1), (1, 2), (1, 3), (2, 7), (2, 8), (2, 9)] {
+            s.update_state_on(BranchId(branch), "v", StateOperation::Set(n.to_string().into_bytes())).unwrap();
+        }
+        s.update_state_on(BranchId(2), "w", StateOperation::Set(b"0".to_vec())).unwrap();
+        s.put_derived("one", b"1", true).unwrap();
+        s.put_derived("two", b"2", true).unwrap();
+        drop(s);
+        let c = rusqlite::Connection::open(dir.join("index.db")).unwrap();
+        assert_eq!(c.execute(&format!("update rec set {change}"), []).unwrap(), 1);
+        c.execute("update derived set name='two' where name='one'", []).unwrap();
+        drop(c);
+        let s = open(&dir);
+        let mut made = vec![];
+        for (branch, name, right) in [(1, "main", b"2"), (2, "other", b"8")] {
+            if let Ok(v) = s.get_state_at_on(BranchId(branch), "v", Sequence(2)) {
+                assert_eq!(v.unwrap(), right, "{change}: {name} at 2");
+            }
+            if let Ok(b) = s.create_branch_at(&format!("from {name}"), name, Sequence(2)) {
+                made.push((b.id, right));
+            }
+        }
+        assert!(s.get_derived("two").unwrap().is_empty(), "it can be derived again");
+        drop(s);
+        no_index(&dir);
+        let s = open(&dir);
+        for (id, right) in made {
+            assert_eq!(s.get_state_on(id, "v").unwrap().unwrap(), right, "{change}: branch {} for good", id.0);
+        }
     }
-    s.put_derived("one", b"1", true).unwrap();
-    s.put_derived("two", b"2", true).unwrap();
-    drop(s);
-    let c = rusqlite::Connection::open(dir.join("index.db")).unwrap();
-    assert_eq!(c.execute("update rec set seq=2 where id=3", []).unwrap(), 1);
-    c.execute("update derived set name='two' where name='one'", []).unwrap();
-    drop(c);
-    let s = open(&dir);
-    assert!(s.get_state_at_on(BranchId(1), "v", Sequence(2)).is_err());
-    assert!(s.create_branch_at("b", "main", Sequence(2)).is_err());
-    assert!(s.get_derived("two").unwrap().is_empty(), "it can be derived again");
-    drop(s);
-    no_index(&dir);
-    assert_eq!(open(&dir).get_state_at_on(BranchId(1), "v", Sequence(2)).unwrap().unwrap(), b"2");
+}
+
+/// Stores that differ in a blob only have different logs too.
+#[test]
+fn an_index_of_other_blobs_is_not_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b] = [1, 2].map(|seed| {
+        let dir = tmp.path().join(seed.to_string());
+        let s = open(&dir);
+        let h = s.store_blob(&noise(seed, 4096), "image/png").unwrap();
+        s.put_derived("d", &[seed], true).unwrap();
+        drop(s);
+        (dir, h)
+    });
+    no_index(&b.0);
+    std::fs::copy(a.0.join("index.db"), b.0.join("index.db")).unwrap();
+    let s = open(&b.0);
+    assert!(s.get_blob(&b.1).unwrap().is_some() && s.get_blob(&a.1).unwrap().is_none());
+    assert!(s.get_derived("d").unwrap().is_empty());
 }

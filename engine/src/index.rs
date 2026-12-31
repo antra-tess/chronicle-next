@@ -305,6 +305,14 @@ impl Index {
         self.one("select id from rec where b=? and s=? and seq<=? and t=0 order by seq desc limit 1", &[branch as i64, i64::from(state), seq.min(i64::MAX as u64) as i64])
     }
 
+    /// The next update of a state on one branch after a sequence.
+    pub fn update_after(&self, branch: u64, state: u32, seq: u64) -> Result<Option<u64>> {
+        if let Some(id) = self.one("select id from rec where b=? and s=? and seq>? and t=0 order by seq limit 1", &[branch as i64, i64::from(state), seq.min(i64::MAX as u64) as i64])? {
+            return Ok(Some(id));
+        }
+        Ok(self.pending.rows.iter().find(|(_, r)| r.branch == branch && r.state == state && r.kind == 0 && r.seq > seq).map(|(id, _)| *id))
+    }
+
     /// The oldest update of a state on one branch.
     pub fn first_update(&self, branch: u64, state: u32) -> Result<Option<u64>> {
         if let Some(id) = self.one("select id from rec where b=? and s=? and t=0 order by seq limit 1", &[branch as i64, i64::from(state)])? {
