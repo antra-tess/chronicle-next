@@ -561,11 +561,12 @@ pub fn names(old: &Path, new: Option<&Path>) -> Result<std::collections::BTreeSe
     Ok(names)
 }
 
-/// Whether anything was written to the store at `new` since its import. Opening and closing it leaves only empty commits.
+/// Whether anything was written to the store at `new` since its import. Opening and closing it leaves only empty commits,
+/// and which fields are indexed says nothing of what is stored.
 fn changed_since(new: &Path, p: &Progress) -> Result<bool> {
     let mut changed = false;
     Log::open(new, u64::MAX)?.replay(p.segment, p.off, &[], |frames, _| {
-        changed |= !frames.is_empty();
+        changed |= frames.iter().any(|(kind, _, _)| *kind != frame::FIELD);
         Ok(())
     })?;
     Ok(changed)
