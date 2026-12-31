@@ -4,9 +4,10 @@
 // new store; their times are those of this run, except where an item holds its own.
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import url from 'node:url';
+import { catalogOf, namesIn, tool } from './catalog.mjs';
 
 const [library, from, to] = process.argv.slice(2);
 if (!to) throw Error('node back.mjs <@animalabs/chronicle folder> <new store> <old store>');
@@ -27,16 +28,20 @@ function update(s, id, d) {
   }
 }
 
-const run = spawn(path.join(path.dirname(url.fileURLToPath(import.meta.url)), process.env.CHRONICLE_BACK ?? 'target/release/chronicle-back'), [from, to], { stdio: ['ignore', 'pipe', 'inherit'] });
+const names = namesIn(to, from), catalog = `${path.resolve(to)}.catalog.json`;
+fs.writeFileSync(catalog, catalogOf(JsStore, to, names));
+const run = spawn(tool('chronicle-back'), [from, to, catalog], { stdio: ['ignore', 'pipe', 'inherit'] });
 const lines = readline.createInterface({ input: run.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
-// Its first line comes once the old store is found to be as it was; before that it isn't opened.
-if ((await lines.next()).done) process.exit(1);
+// Its first line comes once the old store is found to be as it was; before that nothing is written to it.
+const begun = await lines.next();
+fs.unlinkSync(catalog);
+if (begun.done) process.exit(1);
 const old = JsStore.open({ path: to });
 // The first chronicle's own snapshots take ids; without them each record gets the one it had.
 old.setAutoSnapshot(false);
-const names = new Map(old.listBranches().map((b) => [Number(b.id), b.name]));
+const branches = new Map(old.listBranches().map((b) => [Number(b.id), b.name]));
 const views = new Map();
-const on = (branch) => { if (!views.has(branch)) views.set(branch, old.view(names.get(branch))); return views.get(branch); };
+const on = (branch) => { if (!views.has(branch)) views.set(branch, old.view(branches.get(branch))); return views.get(branch); };
 const bytes = (v) => (typeof v === 'string' ? Buffer.from(v, 'utf8') : Buffer.from(v.hex, 'hex'));
 const known = new Map(old.listStates().map((s) => [s.id, s.strategy]));
 
@@ -57,14 +62,14 @@ for await (const text of { [Symbol.asyncIterator]: () => lines }) {
     if (known.has(line.id)) old.updateStateStrategy(r); else old.registerState(r);
     known.set(line.id, line.strategy);
   } else if (line.k === 'made') {
-    const parent = names.get(line.parent), has = on(line.parent), at = Number(old.listBranches().find((b) => b.name === parent).head);
-    const kept = new Set(line.states), all = [...known.keys()].filter((s) => (line.at === at ? has.stateHeadOffset(s) !== null : has.getStateAt?.(s, line.at) != null || has.getStateJsonAt(s, line.at) !== null));
+    const parent = branches.get(line.parent), has = on(line.parent), at = Number(old.listBranches().find((b) => b.name === parent).head);
+    const kept = new Set(line.states), all = [...new Set([...known.keys(), ...names])].filter((s) => (line.at === at ? has.stateHeadOffset(s) !== null : has.getStateAt?.(s, line.at) != null || has.getStateJsonAt(s, line.at) !== null));
     const part = all.some((s) => !kept.has(s)) ? { stateIds: [...kept] } : null;
     const b = line.at === at ? (part ? (kept.size ? old.createBranchWithStates(line.name, parent, part) : old.createEmptyBranch(line.name, parent)) : old.createBranch(line.name, parent)) : part ? old.createBranchAtWithStates(line.name, parent, line.at, part) : old.createBranchAt(line.name, parent, line.at);
     if (Number(b.id) !== line.branch) throw Error(`branch ${line.name} was ${line.branch} and became ${b.id}`);
-    names.set(line.branch, line.name);
-  } else if (line.k === 'gone') { old.deleteBranch(names.get(line.branch)); names.delete(line.branch); views.delete(line.branch); }
-  else if (line.k === 'current') old.switchBranch(names.get(line.branch));
+    branches.set(line.branch, line.name);
+  } else if (line.k === 'gone') { old.deleteBranch(branches.get(line.branch)); branches.delete(line.branch); views.delete(line.branch); }
+  else if (line.k === 'current') old.switchBranch(branches.get(line.branch));
   if (count % 20000 === 0) console.log(`${count} done`);
 }
 if (!ended) throw Error('the list of changes ended early: the old store is incomplete, start again from its copy');

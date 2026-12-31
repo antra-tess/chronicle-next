@@ -23,7 +23,12 @@ fn main() {
         Ok(chronicle::import::import(old.as_ref(), new.as_ref(), &std::fs::read(catalog)?, a.get(4).is_some_and(|r| r == "rest"), &mut |s| println!("{:.0}s {s}", t.elapsed().as_secs_f64()))?)
     };
     match run() {
-        Ok(s) => println!("{:.0}s done: {s:?}", t.elapsed().as_secs_f64()),
+        Ok(s) => {
+            if !s.damaged_blobs.is_empty() {
+                eprintln!("WARNING: {} blob(s) are damaged in the old store and are not in the new one: {}", s.damaged_blobs.len(), s.damaged_blobs.join(", "));
+            }
+            println!("{:.0}s done: {s:?}", t.elapsed().as_secs_f64());
+        }
         Err(e) => {
             eprintln!("the import stopped: {e}\nThe old store is unchanged. The new one isn't finished: start over from a copy, or from nothing.");
             std::process::exit(1);

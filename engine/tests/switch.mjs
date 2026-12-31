@@ -80,6 +80,70 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
   fs.rmSync(tmp, { recursive: true });
 }
 {
+  // A branch made with some of the states gets no others back, registered or not; and one made and deleted before the import left its number used.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), from = path.join(tmp, 'old'), to = path.join(tmp, 'new');
+  let s = Old.openOrCreate({ path: from });
+  s.registerState({ id: 'a', strategy: 'snapshot' });
+  s.setStateJson('a', 'public');
+  s.setStateJson('z', 'private');
+  s.setStateJson('z', 'private too');
+  s.createBranch('gone');
+  s.deleteBranch('gone');
+  s.close();
+  const other = path.join(tmp, 'other');
+  fs.cpSync(from, other, { recursive: true });
+  assert.ok(run('import.mjs', from, to).ok);
+  s = New.open({ path: to });
+  s.createBranchWithStates('head', 'main', { stateIds: ['a'] });
+  s.createBranchAtWithStates('past', 'main', 2, { stateIds: ['a'] });
+  s.createEmptyBranch('empty', 'main');
+  s.view('head').setStateJson('z', 'its own');
+  s.close();
+  // The same log, but another branch: not the store that was imported.
+  s = Old.open({ path: other });
+  s.createBranch('theirs');
+  s.close();
+  assert.ok(!run('back.mjs', to, other).ok, 'a store with other branches');
+  const r = run('back.mjs', to, from);
+  assert.ok(r.ok, r.said);
+  s = Old.open({ path: from });
+  assert.deepEqual(['head', 'past', 'empty'].map((b) => [s.view(b).getStateJson('a'), s.view(b).getStateJson('z')]), [['public', 'its own'], ['public', null], [null, null]]);
+  assert.equal(s.view('head').getStateJsonAt('z', 2), null, 'nor its past');
+  s.close();
+  fs.rmSync(tmp, { recursive: true });
+}
+{
+  // What would join into another list is refused, a readable folder of blobs is read wherever it is, and a damaged blob is named.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), from = path.join(tmp, 'old'), to = path.join(tmp, 'new');
+  let s = Old.openOrCreate({ path: from });
+  s.registerState({ id: 'list', strategy: 'append_log' });
+  s.registerState({ id: 'tree', strategy: 'tree' });
+  const [kept, spoilt] = ['one', 'two'].map((t) => s.storeBlob(Buffer.from(t.repeat(400)), 'text/plain'));
+  const tree = { f: { blob_hash: 'ab'.repeat(32), size: 9, mode: 420, note: 'mine' } };
+  s.setStateJson('tree', tree);
+  s.treeSet('tree', 'g', { blobHash: 'cd'.repeat(32), size: 1, mode: 420 });
+  const files = s.treeList('tree').map((e) => e.path);
+  s.close();
+  const shard = (h) => path.join(from, 'blobs', h.slice(0, 2));
+  fs.renameSync(shard(kept), path.join(tmp, 'elsewhere'));
+  fs.symlinkSync(path.join(tmp, 'elsewhere'), shard(kept));
+  fs.truncateSync(path.join(shard(spoilt), spoilt), 30);
+  let r = run('import.mjs', from, to);
+  assert.ok(r.ok, r.said);
+  assert.match(r.said, new RegExp(`WARNING: 1 blob\\(s\\) are damaged.*${spoilt}`));
+  s = New.open({ path: to });
+  assert.equal(s.getBlob(kept).toString(), 'one'.repeat(400));
+  assert.deepEqual(s.treeList('tree').map((e) => e.path), files);
+  assert.deepEqual(s.getStateJsonAt('tree', 1), tree);
+  s.close();
+  s = Old.open({ path: from });
+  s.appendToState('list', Buffer.from('1,2'));
+  s.close();
+  r = run('import.mjs', from, path.join(tmp, 'again'));
+  assert.ok(!r.ok && /isn't JSON/.test(r.said), r.said);
+  fs.rmSync(tmp, { recursive: true });
+}
+{
   // A number reads the same whichever way it is asked for, and as it was written.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), s = New.openOrCreate({ path: path.join(tmp, 's') });
   s.registerState({ id: 'list', strategy: 'append_log' });

@@ -22,10 +22,11 @@ fn number(b: &[u8]) -> Result<u64> {
     crate::codec::Reader(b).u()
 }
 
-/// Writes one JSON line for each thing done since the import; says how many. `old` has to be as it was then.
-pub fn since_import(path: &Path, old: &Path, out: &mut dyn Write) -> Result<u64> {
+/// Writes one JSON line for each thing done since the import; says how many. `old`, whose catalog
+/// `import.mjs` would give as this, has to be as it was then.
+pub fn since_import(path: &Path, old: &Path, catalog: &[u8], out: &mut dyn Write) -> Result<u64> {
     let p = read_progress(path)?;
-    if !p.is_all_of(old)? {
+    if !p.is_all_of(old, catalog)? {
         return Err(StoreError::InvalidOperation(format!("{} isn't as it was at the import, so nothing was written to it", old.display())));
     }
     let store = Store::open(StoreConfig { path: path.into(), ..Default::default() })?;
@@ -38,7 +39,7 @@ pub fn since_import(path: &Path, old: &Path, out: &mut dyn Write) -> Result<u64>
         out.write_all(b"\n")?;
         Ok(())
     };
-    log.replay(p.segment, p.off, &[], |frames, _, _| {
+    log.replay(p.segment, p.off, &[], |frames, _, _, _, _| {
         for (kind, _, b) in frames {
             match *kind {
                 frame::RECORD | frame::UPDATE => {

@@ -24,7 +24,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const MAGIC: &[u8; 4] = b"RST\0";
 /// Versions 1 and 2 are the first chronicle's.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 const MAIN: &str = "main";
 /// Content up to this size stays in its record; more is stored as chunks.
 const INLINE: usize = 2048;
@@ -34,15 +34,16 @@ const MAP_EVERY: u32 = 256;
 const CACHE_BYTES: usize = 64 << 20;
 
 pub(crate) mod frame {
-    pub const ITEM: u8 = 1;
-    pub const CHUNK: u8 = 2;
-    pub const RECORD: u8 = 3;
-    pub const UPDATE: u8 = 4;
-    pub const BRANCH: u8 = 5;
-    pub const BLOB: u8 = 6;
+    use crate::log::kind;
+    pub const ITEM: u8 = kind(1);
+    pub const CHUNK: u8 = kind(2);
+    pub const RECORD: u8 = kind(3);
+    pub const UPDATE: u8 = kind(4);
+    pub const BRANCH: u8 = kind(5);
+    pub const BLOB: u8 = kind(6);
     // 7 is COMMIT, the log's own.
-    pub const STATE: u8 = 8;
-    pub const FIELD: u8 = 9;
+    pub const STATE: u8 = kind(8);
+    pub const FIELD: u8 = kind(9);
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +215,8 @@ struct Catalog {
     fields: Vec<(u64, u32, String, FieldIndexKind)>,
     records: u64,
     jumps: Vec<(u64, u32, u64, u64)>,
+    /// Where the log holds content that a replay found damaged.
+    damaged: Vec<u64>,
 }
 
 pub(crate) struct FieldEntry {
@@ -248,6 +251,10 @@ pub(crate) struct Inner {
     pub(crate) cached: usize,
     /// Chunks written or read back since the store was opened: new values are put on these as they are.
     pub(crate) sound: HashSet<u64>,
+    /// Places whose content couldn't be read. Nothing new is put on them.
+    bad: HashSet<u64>,
+    /// Those a replay found, which the index remembers.
+    damaged: Vec<u64>,
     pub(crate) tuning: Tuning,
     /// Set if memory and log may disagree; every call after it fails.
     pub(crate) broken: Option<String>,
@@ -268,6 +275,13 @@ fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
 
 fn json(v: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(v).map_err(|e| StoreError::Serialization(e.to_string()))
+}
+
+/// A tree's files, where the value says nothing else.
+pub(crate) fn as_tree(v: &[u8]) -> Option<TreeState> {
+    let files: TreeState = serde_json::from_slice(v).ok()?;
+    let all: serde_json::Value = serde_json::from_slice(v).ok()?;
+    (serde_json::to_value(&files).ok()? == all).then_some(files)
 }
 
 /// A JSON array's items as they are written, or None if it isn't an array.
@@ -483,6 +497,8 @@ impl Inner {
             cache: LruCache::unbounded(),
             cached: 0,
             sound: HashSet::new(),
+            bad: HashSet::new(),
+            damaged: Vec::new(),
             tuning,
             broken: None,
         }
@@ -499,6 +515,7 @@ impl Inner {
             fields: self.fields.iter().map(|((b, s, p), f)| (*b, *s, p.clone(), f.kind)).collect(),
             records: self.records,
             jumps: self.jumps.iter().map(|((b, s, q), id)| (*b, *s, *q, *id)).collect(),
+            damaged: self.damaged.clone(),
         };
         Ok(rmp_serde::to_vec(&c)?)
     }
@@ -506,6 +523,8 @@ impl Inner {
     fn restore(&mut self, p: Position) -> Result<()> {
         let c: Catalog = rmp_serde::from_slice(&p.catalog)?;
         self.records = c.records;
+        self.bad.extend(&c.damaged);
+        self.damaged = c.damaged;
         self.jumps = c.jumps.into_iter().map(|(b, s, q, id)| ((b, s, q), id)).collect();
         (self.last_id, self.commits, self.next_branch, self.current) = (p.last_id, p.commits, c.next_branch, c.current);
         self.by_name = c.branches.iter().map(|b| (b.name.clone(), b.id.0)).collect();
@@ -532,8 +551,11 @@ impl Inner {
         }
     }
 
-    fn content(&self, loc: u64, kind: u8, skip: usize) -> Result<Vec<u8>> {
-        let (found, b) = self.log.read(loc)?;
+    fn content(&mut self, loc: u64, kind: u8, skip: usize) -> Result<Vec<u8>> {
+        let (found, b) = self.log.read(loc).inspect_err(|_| {
+            self.sound.remove(&loc);
+            self.bad.insert(loc);
+        })?;
         if found != kind || b.len() < skip {
             return Err(StoreError::Corruption("the index points at the wrong log record. Delete index.db, and the next open rebuilds it from the log".into()));
         }
@@ -909,7 +931,7 @@ impl Inner {
 
     fn flush(&mut self) -> Result<()> {
         self.log.sync()?;
-        let at = Position { segment: self.log.segment(), off: self.log.off, last_id: self.last_id, commits: self.commits, catalog: self.catalog()? };
+        let at = Position { segment: self.log.segment(), off: self.log.off, last_id: self.last_id, commits: self.commits, chain: self.log.chain, catalog: self.catalog()? };
         self.index.flush(&at)
     }
 
@@ -1017,7 +1039,7 @@ impl Inner {
         };
         for i in new {
             // One item that isn't JSON would make the whole list unreadable.
-            serde_json::from_slice::<serde::de::IgnoredAny>(i).map_err(|e| StoreError::InvalidOperation(format!("an item for state '{state}' isn't JSON: {e}")))?;
+            serde_json::from_slice::<serde_json::Value>(i).map_err(|e| StoreError::InvalidOperation(format!("an item for state '{state}' isn't JSON: {e}")))?;
         }
         let cur = self.version(branch, state)?;
         let known = self.state_ids.get(state).copied();
@@ -1055,6 +1077,15 @@ impl Inner {
                 }
             }
         }
+        // Nor does an operation on a file of a tree that isn't kept as one lose the others.
+        let mut inherited: Vec<TreeOp> = Vec::new();
+        if matches!(op, StateOperation::TreeSet { .. } | StateOperation::TreeRemove { .. } | StateOperation::TreeBatch { .. }) {
+            inherited = self.files_of(prev, val)?;
+            if !matches!(val, Val::Map(_)) {
+                from = 0;
+            }
+        }
+        let mut with = |ops: Vec<TreeOp>| Act::Map(inherited.drain(..).chain(ops).collect());
         let mut splice = |b: &mut Batch, at: usize, del: usize, new: &[&[u8]]| {
             let new: Vec<Entry> = new.iter().map(|i| Self::add_item(b, i)).collect();
             match turned.take() {
@@ -1074,9 +1105,9 @@ impl Inner {
                 let (f, t) = ((*start).min(had), (*end).min(had));
                 (Said::Redact, *start, *end, splice(&mut b, f, t.saturating_sub(f), &[]))
             }
-            StateOperation::TreeSet { path, entry } => (Said::TreeSet, 0, 0, Act::Map(vec![TreeOp::Set { path: path.clone(), entry: entry.clone() }])),
-            StateOperation::TreeRemove { path } => (Said::TreeRemove, 0, 0, Act::Map(vec![TreeOp::Remove { path: path.clone() }])),
-            StateOperation::TreeBatch { ops } => (Said::TreeBatch, 0, 0, Act::Map(ops.clone())),
+            StateOperation::TreeSet { path, entry } => (Said::TreeSet, 0, 0, with(vec![TreeOp::Set { path: path.clone(), entry: entry.clone() }])),
+            StateOperation::TreeRemove { path } => (Said::TreeRemove, 0, 0, with(vec![TreeOp::Remove { path: path.clone() }])),
+            StateOperation::TreeBatch { ops } => (Said::TreeBatch, ops.len(), 0, with(ops.clone())),
             StateOperation::Set(v) | StateOperation::Snapshot(v) | StateOperation::Delta { new_value: v, .. } => {
                 let said = if matches!(op, StateOperation::Snapshot(_)) { Said::Snapshot } else { Said::Set };
                 let act = if is_list && array_items(v)?.is_some() {
@@ -1086,7 +1117,7 @@ impl Inner {
                         from = 0;
                     }
                     act
-                } else if let (Some(StateStrategy::Tree { .. }), Ok(new)) = (&strategy, parse::<TreeState>(v)) {
+                } else if let (Some(StateStrategy::Tree { .. }), Some(new)) = (&strategy, as_tree(v)) {
                     let empty = TreeState::new();
                     let old = if let Val::Map(m) = val { &**m } else { &empty };
                     if !matches!(val, Val::Map(_)) {
@@ -1122,6 +1153,16 @@ impl Inner {
         Ok((record, update.operation, name, had))
     }
 
+    /// The files of a value that a tree operation starts from, where it isn't kept as a tree yet.
+    pub(crate) fn files_of(&mut self, id: u64, val: &Val) -> Result<Vec<TreeOp>> {
+        let held = match val {
+            Val::None | Val::Map(_) => return Ok(Vec::new()),
+            Val::List(_) => return Err(StoreError::Deserialization("state is not a tree".into())),
+            Val::Whole(w, _) => self.whole(id, w)?,
+        };
+        Ok(parse::<TreeState>(&held)?.into_iter().map(|(path, entry)| TreeOp::Set { path, entry }).collect())
+    }
+
     /// Replaces a list with another, storing only what lies between their common start and end.
     /// The flag says that the new list starts from nothing.
     fn replace_list(&mut self, b: &mut Batch, val: &Val, items: &[&[u8]]) -> Result<(Act, bool)> {
@@ -1133,7 +1174,7 @@ impl Inner {
             had.push(e);
             Ok(())
         })?;
-        let same = |e: &Entry, i: &[u8]| e.len as usize == i.len() && e.hash == xxh3_64(i);
+        let same = |e: &Entry, i: &[u8]| e.len as usize == i.len() && e.hash == xxh3_64(i) && !self.bad.contains(&e.loc);
         let start = had.iter().zip(items).take_while(|(e, i)| same(e, i)).count();
         let end = had[start..].iter().rev().zip(items[start..].iter().rev()).take_while(|(e, i)| same(e, i)).count();
         let new = items[start..items.len() - end].iter().map(|i| Self::add_item(b, i)).collect();
@@ -1161,12 +1202,12 @@ impl Inner {
                 let e = *e.ok_or_else(|| StoreError::Corruption(format!("record {id} is an edit without its item")))?;
                 StateOperation::Edit { index: u.a as usize, new_value: self.item(e)?.to_vec() }
             }
-            (Said::TreeSet | Said::TreeRemove, Act::Map(ops)) => match ops.first() {
+            (Said::TreeSet | Said::TreeRemove, Act::Map(ops)) => match ops.last() {
                 Some(TreeOp::Set { path, entry }) => StateOperation::TreeSet { path: path.clone(), entry: entry.clone() },
                 Some(TreeOp::Remove { path }) => StateOperation::TreeRemove { path: path.clone() },
                 None => return Err(StoreError::Corruption(format!("record {id} is an empty tree operation"))),
             },
-            (Said::TreeBatch, Act::Map(ops)) => StateOperation::TreeBatch { ops: ops.clone() },
+            (Said::TreeBatch, Act::Map(ops)) => StateOperation::TreeBatch { ops: ops[ops.len().saturating_sub(u.a as usize)..].to_vec() },
             (Said::Set | Said::Snapshot, _) => {
                 let v = self.load_version(id)?;
                 let b = self.bytes(&v)?;
@@ -1353,6 +1394,7 @@ impl Store {
     }
 
     pub fn create(config: StoreConfig) -> Result<Self> {
+        let new: Vec<PathBuf> = config.path.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).map(Path::to_path_buf).collect();
         fs::create_dir_all(&config.path)?;
         let lock = Self::lock(&config.path)?;
         let manifest = config.path.join("MANIFEST");
@@ -1379,7 +1421,13 @@ impl Store {
         let store = Self::start(config, lock, Tuning::default(), true)?;
         fs::rename(&staged, &manifest)?;
         #[cfg(unix)]
-        File::open(&store.config.path)?.sync_all()?;
+        {
+            File::open(&store.config.path)?.sync_all()?;
+            // Each new directory's name is in the one above it.
+            for dir in new.iter().filter_map(|p| p.parent()) {
+                File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all()?;
+            }
+        }
         Ok(store)
     }
 
@@ -1425,6 +1473,7 @@ impl Store {
         match b.strip_prefix(MAGIC) {
             None => Err(StoreError::InvalidFormat(format!("{} isn't a Chronicle store's MANIFEST", manifest.display()))),
             Some([VERSION, ..]) => Ok(()),
+            Some([3, ..]) => Err(StoreError::InvalidFormat(format!("{} was written by a trial version of this store; import it again from the first chronicle's", path.display()))),
             Some([1 | 2, ..]) => Err(StoreError::InvalidFormat(format!("{} was written by an earlier chronicle; import it into a new store first", path.display()))),
             Some(_) => Err(StoreError::InvalidFormat(format!("Unsupported store version in {}", manifest.display()))),
         }
@@ -1445,7 +1494,7 @@ impl Store {
         if !new && !fs::metadata(&first).is_ok_and(|m| m.len() > 0) {
             return Err(StoreError::Corruption(format!("{} is missing or empty, and a store that has been used can't be without it. Nothing was written; put it back", first.display())));
         }
-        let log = Log::open(&config.path, tuning.segment_bytes)?;
+        let mut log = Log::open(&config.path, tuning.segment_bytes)?;
         let mut index = Index::new(&config.path);
         let (mut segment, mut off) = (1, 0);
         let at = index.load();
@@ -1456,7 +1505,10 @@ impl Store {
                 p.off, p.segment
             )));
         }
-        let sound = at.as_ref().is_some_and(|p| log.commit_ends_at(p.segment, p.off, p.last_id));
+        let sound = at.as_ref().is_some_and(|p| log.commit_ends_at(p.segment, p.off, p.last_id, p.chain));
+        if let Some(p) = &at {
+            log.known = (p.segment, p.off);
+        }
         if !sound {
             index.discard()?;
         }
@@ -1473,18 +1525,24 @@ impl Store {
         }
         // The log is read by one part of the store while another takes in what it says.
         let mut reading = Log::open(&config.path, tuning.segment_bytes)?;
-        let cut = reading.replay(segment, off, &[frame::ITEM, frame::CHUNK, frame::BLOB], |frames, n, end| {
+        reading.known = inner.log.known;
+        let cut = reading.replay(segment, off, &[frame::ITEM, frame::CHUNK, frame::BLOB], |frames, n, end, last_id, chain| {
             for (kind, loc, p) in frames {
                 inner.apply(*kind, *loc, p)?;
+            }
+            if inner.last_id != last_id {
+                return Err(StoreError::Corruption(format!("the commit that ends at {end} of log file {n} is of record {last_id}, and the log before it comes to {}", inner.last_id)));
             }
             inner.commits += 1;
             inner.log.off = end;
             if inner.due() {
-                let at = Position { segment: n, off: end, last_id: inner.last_id, commits: inner.commits, catalog: inner.catalog()? };
+                let at = Position { segment: n, off: end, last_id: inner.last_id, commits: inner.commits, chain, catalog: inner.catalog()? };
                 inner.index.flush(&at)?;
             }
             Ok(())
         })?;
+        inner.damaged.extend(&reading.left_out);
+        inner.bad.extend(&reading.left_out);
         inner.log = reading;
         if inner.commits == 0 {
             // A new store's first commit is its main branch, so that every open finds the same one.
@@ -1492,10 +1550,12 @@ impl Store {
             inner.branch_change(&BranchChange::Made(main, vec![]))?;
             inner.log.sync()?;
         }
-        let recovery = cut.map(|(truncated_at, dropped_bytes)| {
+        let damaged_content = inner.damaged.len() as u64;
+        if let Some((truncated_at, dropped_bytes)) = cut {
             tracing::warn!(truncated_at, dropped_bytes, "the log ended in an unfinished commit, which was cut off");
-            RecoveryReport { truncated_at, dropped_bytes, valid_records: inner.last_id, unregistered_states: vec![], undecodable_state_updates: 0, updates_on_missing_branches: 0 }
-        });
+        }
+        let (truncated_at, dropped_bytes) = cut.unwrap_or((inner.log.size(), 0));
+        let recovery = (cut.is_some() || damaged_content > 0).then_some(RecoveryReport { truncated_at, dropped_bytes, valid_records: inner.last_id, unregistered_states: vec![], undecodable_state_updates: 0, updates_on_missing_branches: 0, damaged_content });
         Ok(Store { config, _lock: lock, inner: Mutex::new(inner), subscriptions: SubscriptionManager::new(), auto_snapshot: AtomicBool::new(true), recovery })
     }
 
@@ -1512,7 +1572,11 @@ impl Store {
     }
 
     pub fn sync(&self) -> Result<()> {
-        self.lock_inner().log.sync()
+        let mut g = self.lock_inner();
+        let last = g.last_id;
+        let said = g.log.sync_and_say_so(last)?;
+        g.commits += u64::from(said);
+        Ok(())
     }
 
     /// The first chronicle wrote snapshots after some writes, and reported those that failed. This one has none.
@@ -1830,6 +1894,8 @@ impl Store {
     pub fn compact_state_on(&self, branch: BranchId, state: &str) -> Result<Option<Record>> {
         let mut g = self.lock_inner();
         let Some(v) = g.version(branch, state)? else { return Ok(None) };
+        // What can't be read isn't said again.
+        g.bytes(&v)?;
         let s = g.state_ids[state];
         let (id, seq, time) = (g.last_id + 1, g.branch(branch)?.head.0 + 1, Timestamp::now().0);
         let mut b = g.log.batch()?;
@@ -2128,7 +2194,7 @@ impl Drop for Store {
         let last = g.last_id;
         let r = g.log.sync_and_say_so(last).and_then(|said| {
             g.commits += u64::from(said);
-            if g.index.exists() || g.log.size() >= g.tuning.index_from { g.flush() } else { Ok(()) }
+            if g.index.exists() || g.log.size() >= g.tuning.index_from { g.flush() } else { g.log.sync() }
         });
         if let Err(error) = r {
             tracing::warn!(%error, path = %self.config.path.display(), "the last sync failed; the next open recovers what reached the disk");

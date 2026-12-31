@@ -2,8 +2,9 @@
 //!
 //! A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers type and payload.
 //! A commit is written with one write call and counts only once its last frame, COMMIT, is whole.
-//! COMMIT holds the last record id, the number of frames before it, and how much of the file was
-//! synced when it was written, which tells an unfinished write from later damage.
+//! COMMIT holds the last record id, the number of frames before it, how much of the file was synced
+//! when it was written, which tells an unfinished write from later damage, and a hash of the checksums
+//! of everything before it, which tells this log from any other.
 //! A segment is never changed once the next one exists.
 
 use crate::error::{Result, StoreError};
@@ -11,8 +12,12 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub(crate) const FRAME: usize = 9;
-pub(crate) const COMMIT: u8 = 7;
-const COMMIT_LEN: usize = 20;
+/// A frame's type with its complement in the upper half, so that no changed bit makes one type another.
+pub(crate) const fn kind(n: u8) -> u8 {
+    n | (n ^ 15) << 4
+}
+pub(crate) const COMMIT: u8 = kind(7);
+const COMMIT_LEN: usize = 28;
 const SYNC_EVERY: u32 = 100;
 const SYNC_BYTES: u64 = 64 << 20;
 
@@ -27,6 +32,8 @@ pub struct RecoveryReport {
     pub unregistered_states: Vec<(String, u64)>,
     pub undecodable_state_updates: u64,
     pub updates_on_missing_branches: u64,
+    /// Pieces of content in the log that no longer match their checksums.
+    pub damaged_content: u64,
 }
 
 /// The frames of one commit being put together. Its place in the log is known from the start,
@@ -72,6 +79,36 @@ pub(crate) struct Log {
     unsynced_bytes: u64,
     /// Set when a write or sync failed in a way that leaves the file's state unknown.
     lost: Option<String>,
+    /// A hash of the checksums of every frame up to `off`.
+    pub chain: u64,
+    /// A place in the log that the index knows to be on the disk.
+    pub known: (usize, u64),
+    /// Content that the last replay found damaged.
+    pub left_out: Vec<Loc>,
+}
+
+/// What a COMMIT frame says.
+struct Said {
+    last_id: u64,
+    frames: usize,
+    synced: u64,
+    chain: u64,
+}
+
+impl Said {
+    fn read(p: &[u8]) -> Option<Self> {
+        let u = |at: usize| Some(u64::from_le_bytes(p.get(at..at + 8)?.try_into().ok()?));
+        (p.len() == COMMIT_LEN).then_some(())?;
+        Some(Said { last_id: u(0)?, frames: u32::from_le_bytes(p[8..12].try_into().ok()?) as usize, synced: u(12)?, chain: u(20)? })
+    }
+}
+
+/// The chain after one more commit, whose frames have these checksums.
+fn link(chain: u64, sums: &[u8]) -> u64 {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(&chain.to_le_bytes());
+    h.update(sums);
+    h.digest()
 }
 
 fn full_sync(f: &File) -> std::io::Result<()> {
@@ -102,7 +139,7 @@ impl Log {
                 Self::segment_path(dir, segments.len() + 1).display()
             )));
         }
-        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, synced: 0, said_to: 0, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None };
+        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, synced: 0, said_to: 0, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None, chain: 0, known: (0, 0), left_out: Vec::new() };
         if log.segments.is_empty() {
             log.add_segment()?;
         }
@@ -150,11 +187,27 @@ impl Log {
         self.holds_segment(segment) && self.segments[segment - 1].metadata().is_ok_and(|m| m.len() >= off)
     }
 
-    /// Whether a commit frame naming `last_id` ends at this place.
-    pub fn commit_ends_at(&self, segment: usize, off: u64, last_id: u64) -> bool {
-        let Some(at) = off.checked_sub((FRAME + COMMIT_LEN) as u64) else { return false };
-        self.holds_segment(segment)
-            && matches!(self.read((segment as u64) << 32 | at), Ok((COMMIT, p)) if p.len() == COMMIT_LEN && p[..8] == last_id.to_le_bytes())
+    fn commit_at(&self, segment: usize, off: u64) -> Option<Said> {
+        let at = off.checked_sub((FRAME + COMMIT_LEN) as u64)?;
+        match self.read((segment as u64) << 32 | at) {
+            Ok((COMMIT, p)) => Said::read(&p),
+            _ => None,
+        }
+    }
+
+    /// Whether the commit that ends at this place is this one, after the very same log.
+    pub fn commit_ends_at(&self, segment: usize, off: u64, last_id: u64, chain: u64) -> bool {
+        self.commit_at(segment, off).is_some_and(|c| (c.last_id, c.chain) == (last_id, chain))
+    }
+
+    fn chain_at(&self, segment: usize, off: u64) -> Result<u64> {
+        let (segment, off) = match (segment, off) {
+            (1, 0) => return Ok(0),
+            (n, 0) => (n - 1, self.segments[n - 2].metadata()?.len()),
+            place => place,
+        };
+        let c = self.commit_at(segment, off).ok_or_else(|| StoreError::Corruption(format!("no commit ends at {off} of {}", Self::segment_path(&self.dir, segment).display())))?;
+        Ok(c.chain)
     }
 
     pub fn read(&self, loc: Loc) -> Result<(u8, Vec<u8>)> {
@@ -203,7 +256,15 @@ impl Log {
         let mut end = [0u8; COMMIT_LEN];
         end[..8].copy_from_slice(&last_id.to_le_bytes());
         end[8..12].copy_from_slice(&batch.frames.to_le_bytes());
-        end[12..].copy_from_slice(&self.synced.to_le_bytes());
+        end[12..20].copy_from_slice(&self.synced.to_le_bytes());
+        let mut sums = Vec::with_capacity(batch.frames as usize * 4);
+        let mut at = 0;
+        while at < batch.buf.len() {
+            sums.extend_from_slice(&batch.buf[at + 4..at + 8]);
+            at += FRAME + u32::from_le_bytes(batch.buf[at..at + 4].try_into().expect("four bytes")) as usize;
+        }
+        let chain = link(self.chain, &sums);
+        end[20..].copy_from_slice(&chain.to_le_bytes());
         let body = batch.buf.len();
         batch.add(COMMIT, &end);
         let file = self.segments.last().expect("a log has a segment");
@@ -215,6 +276,7 @@ impl Log {
             }
             return Err(e.into());
         }
+        self.chain = chain;
         self.off += batch.buf.len() as u64;
         self.unsynced += 1;
         self.unsynced_bytes += batch.buf.len() as u64;
@@ -260,8 +322,14 @@ impl Log {
     /// write is cut back to its last whole commit. Damage to what had been synced is never cut:
     /// a frame of `content` that no longer matches its checksum is left out, and whatever needed it
     /// says so when read; damage to anything else refuses the store.
-    pub fn replay(&mut self, segment: usize, off: u64, content: &[u8], mut each: impl FnMut(&[(u8, Loc, &[u8])], usize, u64) -> Result<()>) -> Result<Option<(u64, u64)>> {
+    pub fn replay(&mut self, segment: usize, off: u64, content: &[u8], mut each: impl FnMut(&[(u8, Loc, &[u8])], usize, u64, u64, u64) -> Result<()>) -> Result<Option<(u64, u64)>> {
         let last = self.segments.len();
+        self.chain = self.chain_at(segment, off)?;
+        self.left_out.clear();
+        // A process that died may have left the end with the system only, and what is read here is built upon.
+        full_sync(&self.segments[last - 1])?;
+        // Whether the last commit says that everything before it is synced.
+        let mut said = self.commit_at(segment, off).is_some_and(|c| c.frames == 0 && c.synced + (FRAME + COMMIT_LEN) as u64 == off);
         for n in segment..=last {
             let file = self.segments[n - 1].try_clone()?;
             let size = file.metadata()?.len();
@@ -273,7 +341,8 @@ impl Log {
             let mut frames: Vec<(u8, u64, usize)> = Vec::new();
             // Where the checked part of a damaged segment begins to be known as synced, once asked.
             let mut settled: Option<u64> = (n < last).then_some(u64::MAX);
-            let mut left_out = 0;
+            let mut left_out: Vec<Loc> = Vec::new();
+            let mut sums: Vec<u8> = Vec::new();
             loop {
                 let have = |win: &Vec<u8>, at: u64, n: usize| at + n as u64 <= win_at + win.len() as u64;
                 let mut need = FRAME;
@@ -305,20 +374,26 @@ impl Log {
                         break;
                     }
                     tracing::warn!(segment = n, at = pos, "a damaged piece of content in the log was left out; what needs it can't be read");
-                    left_out += 1;
+                    left_out.push((n as u64) << 32 | pos);
+                    sums.extend_from_slice(&win[i + 4..i + 8]);
                     pos += need as u64;
                     continue;
                 }
                 pos += need as u64;
                 if kind != COMMIT {
+                    sums.extend_from_slice(&win[i + 4..i + 8]);
                     frames.push((kind, pos - need as u64, need - FRAME));
                     continue;
                 }
-                if payload.len() == COMMIT_LEN && u32::from_le_bytes(payload[8..12].try_into().expect("four bytes")) as usize != frames.len() + left_out {
+                let chain = link(self.chain, &sums);
+                let Some(commit) = Said::read(payload).filter(|c| c.frames == frames.len() + left_out.len() && c.chain == chain) else {
                     pos -= need as u64;
                     break;
-                }
-                left_out = 0;
+                };
+                said = commit.frames == 0 && commit.synced == pos - need as u64;
+                self.chain = chain;
+                sums.clear();
+                self.left_out.append(&mut left_out);
                 let view: Vec<(u8, Loc, &[u8])> = frames
                     .iter()
                     .map(|&(k, at, len)| {
@@ -326,7 +401,7 @@ impl Log {
                         (k, (n as u64) << 32 | at, &win[i..i + len])
                     })
                     .collect();
-                each(&view, n, pos)?;
+                each(&view, n, pos, commit.last_id, chain)?;
                 frames.clear();
                 good = pos;
             }
@@ -349,23 +424,21 @@ impl Log {
                 self.keep_cut(n, good, size)?;
                 self.segments[n - 1].set_len(good)?;
                 full_sync(&self.segments[n - 1])?;
-                self.off = good;
+                (self.off, self.synced) = (good, good);
                 return Ok(Some((self.sealed_bytes + good, size - good)));
             }
             if n == last {
-                self.off = good;
-                self.said_to = good;
-                // A process that died may have left these with the system only, so the next sync is a real one.
-                self.unsynced = u32::from(good > self.synced);
+                (self.off, self.synced) = (good, good);
+                self.said_to = if said { good } else { 0 };
             }
         }
         Ok(None)
     }
 
-    /// How much of a segment any whole commit after a place knew to be synced.
+    /// How much of a segment is known to have been synced, by any whole commit after a place or by the index.
     fn synced_past(&self, n: usize, from: u64) -> Result<u64> {
-        let mut most = 0;
-        self.commits_after(n, from, |p| most = most.max(u64::from_le_bytes(p[12..].try_into().expect("eight bytes"))))?;
+        let mut most = if self.known.0 == n { self.known.1 } else { 0 };
+        self.commits_after(n, from, |p| most = most.max(Said::read(p).map_or(0, |c| c.synced)))?;
         Ok(most)
     }
 

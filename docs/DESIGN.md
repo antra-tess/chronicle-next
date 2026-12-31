@@ -13,7 +13,7 @@ A log file is never changed once the next one exists. Permanent deletion will be
 
 ## Log records
 
-A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the type and payload, and every read checks it. Numbers in payloads are variable-length.
+A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the type and payload, and every read checks it. A type's upper half is its number's complement, so no changed bit makes one type another. Numbers in payloads are variable-length.
 
 | Type | Payload |
 |---|---|
@@ -23,7 +23,7 @@ A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers the ty
 | 4 UPDATE | a state's new version: id, branch, sequence, time, state, the version it changes, and how |
 | 5 BRANCH | a branch made (with the version of each state it starts from), deleted, or made current |
 | 6 BLOB | sha256, type, length, the chunks it is made of |
-| 7 COMMIT | the last record id, the number of frames, and how much of the file was synced by then; ends every commit |
+| 7 COMMIT | the last record id, the number of frames, how much of the file was synced by then, and a hash of the checksums of everything before it; ends every commit |
 | 8 STATE | a state's number, name and strategy |
 | 9 FIELD | a field index registered on a state |
 
@@ -69,7 +69,7 @@ A crash or power cut can leave the newest log file with a broken end; damage can
 | Damage to anything else that was synced | the store doesn't open, and nothing is changed |
 | The log missing, empty, or shorter than the index knows | the store doesn't open, and nothing is changed; it never starts over as an empty one |
 
-Closing a store adds an empty commit after the last sync, so that what was written before it is known to have been synced. Storing a blob again, or saving a value, puts nothing on a damaged piece: what is reused is read back once first, and written again if it can't be.
+`sync` and closing add an empty commit after the sync, so that what was written before it is known to have been synced; what the index covers is known to be too. The hash in COMMIT is kept with the index as well: an index is only used with the log it was made from. Content that a replay finds damaged is counted in `recovery().damagedContent`, now and at every later open; a blob whose own record is damaged reads as one that was never stored once the index is rebuilt. Storing a blob again, or saving a value, puts nothing on a damaged piece: what is reused is read back once first, and written again if it can't be.
 
 ## Additions to the API
 
@@ -90,3 +90,14 @@ Closing a store adds an empty commit after the last sync, so that what was writt
 - Search.
 - Permanent deletion.
 - Several processes reading one store.
+
+The way back checks that the old store is the one that was imported: its length, a hash of a piece every 16 MiB (of all of it up to 128 MB), and its branches and heads.
+
+What doesn't come over as it was:
+
+- The first chronicle's own delta snapshots read as whole snapshots, and an update's own time as its record's.
+- A list keeps its items' text but not the spaces between them, and an empty value set on a list reads as `[]`.
+- Field indexes aren't registered in the new store, nor their registrations in the old one. Registering one again builds it.
+- After something that isn't a list replaces one, its length is 0.
+- A blob that is damaged in the old store is left out, with a warning that names it.
+- An update that puts something into a list that isn't JSON stops the import.

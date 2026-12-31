@@ -291,6 +291,9 @@ pub struct JsRecoveryReport {
     pub dropped_bytes: i64,
     /// Number of valid records that survived recovery.
     pub valid_records: i64,
+    /// Pieces of content in the log that no longer match their checksums. A
+    /// blob among them may read as one that was never stored.
+    pub damaged_content: i64,
     /// Each state whose updates were replayed although the store holds no
     /// registration for it: one written without a registration, or whose
     /// registration an earlier release lost in a crash.
@@ -824,6 +827,7 @@ impl JsStore {
             truncated_at: r.truncated_at as i64,
             dropped_bytes: r.dropped_bytes as i64,
             valid_records: r.valid_records as i64,
+            damaged_content: r.damaged_content as i64,
             unregistered_states: r
                 .unregistered_states
                 .into_iter()
