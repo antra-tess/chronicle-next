@@ -154,6 +154,20 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
   const places = new BigUint64Array(new Uint8Array(s.getStateItemPlaces('list')).buffer);
   for (const read of [s.getStateJson('list'), JSON.parse(s.getStateSlice('list', 0, 30)), JSON.parse(s.getItemsAtPlaces(Array.from(places, Number))), Array.from(places, (_, i) => s.getStateItemJson('list', i))]) assert.deepEqual(read.flat(), numbers);
   s.close();
+  // The first chronicle misreads some of them in the last digit. The check after a move passes over that, and over nothing larger.
+  const from = path.join(tmp, 'old'), to = path.join(tmp, 'new'), check = () => run('current.mjs', second, from, to, 'quick');
+  let k = Old.openOrCreate({ path: from });
+  k.registerState({ id: 'list', strategy: 'append_log' });
+  k.setStateJson('list', numbers);
+  k.setStateJson('one', { all: numbers });
+  assert.notDeepEqual(k.getStateJson('one').all, numbers, 'premise: it misreads some');
+  k.close();
+  assert.ok(run('import.mjs', from, to).ok);
+  assert.ok(check().ok, check().said);
+  k = New.open({ path: to });
+  k.setStateJson('one', { all: numbers.map((n, i) => (i === 7 ? n * (1 + 1e-12) : n)) });
+  k.close();
+  assert.match(check().said, /DIFFERENT: .*one/);
   fs.rmSync(tmp, { recursive: true });
 }
 {

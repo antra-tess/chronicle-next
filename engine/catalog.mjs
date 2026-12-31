@@ -5,7 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
-export const tool = (name) => path.join(path.dirname(url.fileURLToPath(import.meta.url)), 'target/release', name);
+const here = path.dirname(url.fileURLToPath(import.meta.url));
+
+/** A tool that was built here, or that lies beside these scripts where they were copied to. */
+export function tool(name) {
+  const found = [here, path.join(here, 'target/release')].map((d) => path.join(d, name)).find((f) => fs.existsSync(f));
+  if (!found) throw Error(`${name} isn't in ${here}: build it with cargo build --release --bins`);
+  return found;
+}
 
 /** The names of the states that hold values. One nobody registered has its name in the log only. */
 export function namesIn(old, now) {
@@ -32,4 +39,20 @@ export function catalogOf(JsStore, from, names) {
   const text = JSON.stringify({ current: old.currentBranch().name, branches, states: states.map(({ id, strategy }) => ({ id, strategy })), heads });
   old.close();
   return text;
+}
+
+/**
+ * Whether two values are the same, field order too: a reader may send what it reads on as it is. The first
+ * chronicle reads some decimals off in their last digit; those pass, and `off` is told of each.
+ */
+export function alike(x, y, off = () => {}) {
+  if (typeof x === 'number' && typeof y === 'number') {
+    if (x === y) return true;
+    if (!(Math.abs(x - y) <= 4 * Number.EPSILON * Math.abs(x))) return false;
+    off();
+    return true;
+  }
+  if (typeof x !== 'object' || typeof y !== 'object' || x === null || y === null) return x === y;
+  const [a, b] = [Object.keys(x), Object.keys(y)];
+  return Array.isArray(x) === Array.isArray(y) && a.length === b.length && a.every((k, i) => k === b[i] && alike(x[k], y[k], off));
 }

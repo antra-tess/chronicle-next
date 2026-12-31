@@ -1,9 +1,9 @@
-// The newest version of every state on the branch in use, compared to the letter through each store's own library:
+// The newest version of every state on the branch in use, compared through each store's own library:
 // node current.mjs <first chronicle's folder> <this engine's folder> <old store> <new store> [quick]
 // With `quick`, only the length and the newest 20,000 items of long lists.
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { namesIn } from './catalog.mjs';
+import { alike, namesIn } from './catalog.mjs';
 
 const [first, second, a, b, how] = process.argv.slice(2);
 const load = (dir) => createRequire(import.meta.url)(path.resolve(dir, 'index.js')).JsStore;
@@ -20,11 +20,11 @@ const others = names.filter((n) => !registered.some((s) => s.id === n)).map((id)
 for (const { id, strategy } of [...registered, ...others]) {
   const len = old.getStateLen(id);
   states++;
-  if (strategy !== 'append_log' || !(len > 5000)) { if (JSON.stringify(old.getStateJson(id)) !== JSON.stringify(now.getStateJson(id))) bad.push(id); continue; }
+  if (strategy !== 'append_log' || !(len > 5000)) { if (!alike(old.getStateJson(id), now.getStateJson(id))) bad.push(id); continue; }
   if (now.getStateLen(id) !== len) bad.push(`${id}: length`);
   for (let i = how === 'quick' ? Math.max(0, len - 20000) : 0; i < len; i += 5000) {
     items += Math.min(5000, len - i);
-    if (JSON.stringify(JSON.parse(old.getStateSlice(id, i, 5000))) !== JSON.stringify(JSON.parse(now.getStateSlice(id, i, 5000)))) { bad.push(`${id} from ${i}`); break; }
+    if (!alike(JSON.parse(old.getStateSlice(id, i, 5000)), JSON.parse(now.getStateSlice(id, i, 5000)))) { bad.push(`${id} from ${i}`); break; }
   }
 }
 console.log(`compared ${states} states and ${items} items of long lists on "${y.name}": ${bad.length ? 'DIFFERENT: ' + bad.join(', ') : 'all the same'}`);
