@@ -3,8 +3,8 @@
 //! A frame is `length u32, crc32 u32, type u8, payload`; the checksum covers type and payload.
 //! A commit is written with one write call and counts only once its last frame, COMMIT, is whole.
 //! COMMIT holds the last record id, the number of frames before it, how much of the file was synced
-//! when it was written, which tells an unfinished write from later damage, and a hash of the checksums
-//! of everything before it, which tells this log from any other.
+//! when it was written, which tells an unfinished write from later damage, and a hash of what every
+//! frame before it is, which tells this log from any other and a frame from what damage made of it.
 //! A segment is never changed once the next one exists.
 
 use crate::error::{Result, StoreError};
@@ -17,6 +17,8 @@ pub(crate) const fn kind(n: u8) -> u8 {
     n | (n ^ 15) << 4
 }
 pub(crate) const COMMIT: u8 = kind(7);
+/// Items, chunks and blobs: a damaged one costs what needs it, and nothing else.
+pub(crate) const CONTENT: [u8; 3] = [kind(1), kind(2), kind(6)];
 const COMMIT_LEN: usize = 28;
 const SYNC_EVERY: u32 = 100;
 const SYNC_BYTES: u64 = 64 << 20;
@@ -79,12 +81,20 @@ pub(crate) struct Log {
     unsynced_bytes: u64,
     /// Set when a write or sync failed in a way that leaves the file's state unknown.
     lost: Option<String>,
-    /// A hash of the checksums of every frame up to `off`.
+    /// A hash of what every frame up to `off` is.
     pub chain: u64,
     /// A place in the log that the index knows to be on the disk.
     pub known: (usize, u64),
-    /// Content that the last replay found damaged.
-    pub left_out: Vec<Loc>,
+}
+
+/// A whole commit, as a replay hands it on.
+pub(crate) struct Whole<'a> {
+    pub segment: usize,
+    pub end: u64,
+    pub last_id: u64,
+    pub chain: u64,
+    /// Where content of it is damaged and was left out.
+    pub left_out: &'a [Loc],
 }
 
 /// What a COMMIT frame says.
@@ -103,11 +113,21 @@ impl Said {
     }
 }
 
-/// The chain after one more commit, whose frames have these checksums.
-fn link(chain: u64, sums: &[u8]) -> u64 {
+/// What the chain takes of a frame: its type and length, and its checksum, but not a piece of content's,
+/// which may be what is damaged.
+fn told(frames: &mut Vec<u8>, header: &[u8]) {
+    frames.extend_from_slice(&header[..4]);
+    frames.push(header[8]);
+    if !CONTENT.contains(&header[8]) {
+        frames.extend_from_slice(&header[4..8]);
+    }
+}
+
+/// The chain after one more commit of these frames.
+fn link(chain: u64, frames: &[u8]) -> u64 {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     h.update(&chain.to_le_bytes());
-    h.update(sums);
+    h.update(frames);
     h.digest()
 }
 
@@ -139,7 +159,7 @@ impl Log {
                 Self::segment_path(dir, segments.len() + 1).display()
             )));
         }
-        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, synced: 0, said_to: 0, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None, chain: 0, known: (0, 0), left_out: Vec::new() };
+        let mut log = Log { dir: dir.into(), segments, off: 0, sealed_bytes: 0, segment_bytes, synced: 0, said_to: 0, unsynced: 0, sync_every: SYNC_EVERY, unsynced_bytes: 0, lost: None, chain: 0, known: (0, 0) };
         if log.segments.is_empty() {
             log.add_segment()?;
         }
@@ -257,13 +277,13 @@ impl Log {
         end[..8].copy_from_slice(&last_id.to_le_bytes());
         end[8..12].copy_from_slice(&batch.frames.to_le_bytes());
         end[12..20].copy_from_slice(&self.synced.to_le_bytes());
-        let mut sums = Vec::with_capacity(batch.frames as usize * 4);
+        let mut frames = Vec::with_capacity(batch.frames as usize * 9);
         let mut at = 0;
         while at < batch.buf.len() {
-            sums.extend_from_slice(&batch.buf[at + 4..at + 8]);
+            told(&mut frames, &batch.buf[at..at + FRAME]);
             at += FRAME + u32::from_le_bytes(batch.buf[at..at + 4].try_into().expect("four bytes")) as usize;
         }
-        let chain = link(self.chain, &sums);
+        let chain = link(self.chain, &frames);
         end[20..].copy_from_slice(&chain.to_le_bytes());
         let body = batch.buf.len();
         batch.add(COMMIT, &end);
@@ -322,10 +342,9 @@ impl Log {
     /// write is cut back to its last whole commit. Damage to what had been synced is never cut:
     /// a frame of `content` that no longer matches its checksum is left out, and whatever needed it
     /// says so when read; damage to anything else refuses the store.
-    pub fn replay(&mut self, segment: usize, off: u64, content: &[u8], mut each: impl FnMut(&[(u8, Loc, &[u8])], usize, u64, u64, u64) -> Result<()>) -> Result<Option<(u64, u64)>> {
+    pub fn replay(&mut self, segment: usize, off: u64, content: &[u8], mut each: impl FnMut(&[(u8, Loc, &[u8])], &Whole) -> Result<()>) -> Result<Option<(u64, u64)>> {
         let last = self.segments.len();
         self.chain = self.chain_at(segment, off)?;
-        self.left_out.clear();
         // A process that died may have left the end with the system only, and what is read here is built upon.
         full_sync(&self.segments[last - 1])?;
         // Whether the last commit says that everything before it is synced.
@@ -342,7 +361,7 @@ impl Log {
             // Where the checked part of a damaged segment begins to be known as synced, once asked.
             let mut settled: Option<u64> = (n < last).then_some(u64::MAX);
             let mut left_out: Vec<Loc> = Vec::new();
-            let mut sums: Vec<u8> = Vec::new();
+            let mut seen: Vec<u8> = Vec::new();
             loop {
                 let have = |win: &Vec<u8>, at: u64, n: usize| at + n as u64 <= win_at + win.len() as u64;
                 let mut need = FRAME;
@@ -375,25 +394,24 @@ impl Log {
                     }
                     tracing::warn!(segment = n, at = pos, "a damaged piece of content in the log was left out; what needs it can't be read");
                     left_out.push((n as u64) << 32 | pos);
-                    sums.extend_from_slice(&win[i + 4..i + 8]);
+                    told(&mut seen, &win[i..i + FRAME]);
                     pos += need as u64;
                     continue;
                 }
                 pos += need as u64;
                 if kind != COMMIT {
-                    sums.extend_from_slice(&win[i + 4..i + 8]);
+                    told(&mut seen, &win[i..i + FRAME]);
                     frames.push((kind, pos - need as u64, need - FRAME));
                     continue;
                 }
-                let chain = link(self.chain, &sums);
+                let chain = link(self.chain, &seen);
                 let Some(commit) = Said::read(payload).filter(|c| c.frames == frames.len() + left_out.len() && c.chain == chain) else {
                     pos -= need as u64;
                     break;
                 };
                 said = commit.frames == 0 && commit.synced == pos - need as u64;
                 self.chain = chain;
-                sums.clear();
-                self.left_out.append(&mut left_out);
+                seen.clear();
                 let view: Vec<(u8, Loc, &[u8])> = frames
                     .iter()
                     .map(|&(k, at, len)| {
@@ -401,7 +419,8 @@ impl Log {
                         (k, (n as u64) << 32 | at, &win[i..i + len])
                     })
                     .collect();
-                each(&view, n, pos, commit.last_id, chain)?;
+                each(&view, &Whole { segment: n, end: pos, last_id: commit.last_id, chain, left_out: &left_out })?;
+                left_out.clear();
                 frames.clear();
                 good = pos;
             }

@@ -251,8 +251,6 @@ pub(crate) struct Inner {
     pub(crate) cached: usize,
     /// Chunks written or read back since the store was opened: new values are put on these as they are.
     pub(crate) sound: HashSet<u64>,
-    /// Places whose content couldn't be read. Nothing new is put on them.
-    bad: HashSet<u64>,
     /// Those a replay found, which the index remembers.
     damaged: Vec<u64>,
     pub(crate) tuning: Tuning,
@@ -497,7 +495,6 @@ impl Inner {
             cache: LruCache::unbounded(),
             cached: 0,
             sound: HashSet::new(),
-            bad: HashSet::new(),
             damaged: Vec::new(),
             tuning,
             broken: None,
@@ -523,7 +520,6 @@ impl Inner {
     fn restore(&mut self, p: Position) -> Result<()> {
         let c: Catalog = rmp_serde::from_slice(&p.catalog)?;
         self.records = c.records;
-        self.bad.extend(&c.damaged);
         self.damaged = c.damaged;
         self.jumps = c.jumps.into_iter().map(|(b, s, q, id)| ((b, s, q), id)).collect();
         (self.last_id, self.commits, self.next_branch, self.current) = (p.last_id, p.commits, c.next_branch, c.current);
@@ -554,7 +550,6 @@ impl Inner {
     fn content(&mut self, loc: u64, kind: u8, skip: usize) -> Result<Vec<u8>> {
         let (found, b) = self.log.read(loc).inspect_err(|_| {
             self.sound.remove(&loc);
-            self.bad.insert(loc);
         })?;
         if found != kind || b.len() < skip {
             return Err(StoreError::Corruption("the index points at the wrong log record. Delete index.db, and the next open rebuilds it from the log".into()));
@@ -593,9 +588,10 @@ impl Inner {
         }
     }
 
-    /// Whether a chunk still reads back as this. A damaged one must not carry anything new.
-    fn is_sound(&mut self, loc: u64, piece: &[u8]) -> bool {
-        let sound = self.sound.contains(&loc) || self.content(loc, frame::CHUNK, 32).is_ok_and(|b| b == piece);
+    /// Whether a chunk or an item still reads back as this. A damaged one must not carry anything new.
+    fn is_sound(&mut self, loc: u64, kind: u8, piece: &[u8]) -> bool {
+        let skip = if kind == frame::CHUNK { 32 } else { 0 };
+        let sound = self.sound.contains(&loc) || self.content(loc, kind, skip).is_ok_and(|b| b == piece);
         if sound {
             self.sound.insert(loc);
         }
@@ -616,7 +612,7 @@ impl Inner {
             let h = *blake3::hash(piece).as_bytes();
             let loc = match made.get(&h).copied() {
                 Some(l) => l,
-                None => match self.index.chunk(&h)?.filter(|l| self.is_sound(*l, piece)) {
+                None => match self.index.chunk(&h)?.filter(|l| self.is_sound(*l, frame::CHUNK, piece)) {
                     Some(l) => l,
                     None => {
                         let mut p = h.to_vec();
@@ -816,8 +812,8 @@ impl Inner {
             return Err(StoreError::Corruption(format!("record {id} isn't a state update")));
         }
         let u = Update::decode(&b)?;
-        if u.id != id {
-            return Err(StoreError::Corruption(format!("the index has record {} for {id}. Delete index.db, and the next open rebuilds it from the log", u.id)));
+        if (u.id, u.branch, u.seq, u.state) != (id, row.branch, row.seq, row.state) {
+            return Err(StoreError::Corruption(format!("the index has record {} of sequence {} for {id} of {}. Delete index.db, and the next open rebuilds it from the log", u.id, u.seq, row.seq)));
         }
         Ok(u)
     }
@@ -961,6 +957,15 @@ impl Inner {
 
     /// The version a state had when its branch stood at a sequence.
     fn version_at(&self, branch: u64, state: u32, at: u64) -> Result<Option<u64>> {
+        let found = self.find_version(branch, state, at)?;
+        if let Some(id) = found {
+            // A branch may be built on it for good, so the log has to say the same as the index.
+            self.update(id)?;
+        }
+        Ok(found)
+    }
+
+    fn find_version(&self, branch: u64, state: u32, at: u64) -> Result<Option<u64>> {
         let Some(h) = self.heads.get(&branch).and_then(|h| h.get(&state)) else { return Ok(None) };
         let mut id = h.id;
         loop {
@@ -1174,7 +1179,7 @@ impl Inner {
             had.push(e);
             Ok(())
         })?;
-        let same = |e: &Entry, i: &[u8]| e.len as usize == i.len() && e.hash == xxh3_64(i) && !self.bad.contains(&e.loc);
+        let mut same = |e: &Entry, i: &[u8]| e.len as usize == i.len() && e.hash == xxh3_64(i) && self.is_sound(e.loc, frame::ITEM, i);
         let start = had.iter().zip(items).take_while(|(e, i)| same(e, i)).count();
         let end = had[start..].iter().rev().zip(items[start..].iter().rev()).take_while(|(e, i)| same(e, i)).count();
         let new = items[start..items.len() - end].iter().map(|i| Self::add_item(b, i)).collect();
@@ -1509,7 +1514,19 @@ impl Store {
         if let Some(p) = &at {
             log.known = (p.segment, p.off);
         }
+        // An open that is refused, or cut short, leaves the next one what this index knew.
+        let known = config.path.join("index.known");
+        if let Some([n, off]) = fs::read(&known).ok().and_then(|b| rmp_serde::from_slice::<[u64; 2]>(&b).ok()) {
+            log.known = log.known.max((n as usize, off));
+        }
         if !sound {
+            if log.known.1 > 0 {
+                let mut f = File::create(&known)?;
+                std::io::Write::write_all(&mut f, &rmp_serde::to_vec(&[log.known.0 as u64, log.known.1])?)?;
+                f.sync_all()?;
+                #[cfg(unix)]
+                File::open(&config.path)?.sync_all()?;
+            }
             index.discard()?;
         }
         let mut inner = Inner::new(log, index, tuning);
@@ -1526,23 +1543,27 @@ impl Store {
         // The log is read by one part of the store while another takes in what it says.
         let mut reading = Log::open(&config.path, tuning.segment_bytes)?;
         reading.known = inner.log.known;
-        let cut = reading.replay(segment, off, &[frame::ITEM, frame::CHUNK, frame::BLOB], |frames, n, end, last_id, chain| {
+        let cut = reading.replay(segment, off, &crate::log::CONTENT, |frames, at| {
             for (kind, loc, p) in frames {
                 inner.apply(*kind, *loc, p)?;
             }
-            if inner.last_id != last_id {
-                return Err(StoreError::Corruption(format!("the commit that ends at {end} of log file {n} is of record {last_id}, and the log before it comes to {}", inner.last_id)));
+            if inner.last_id != at.last_id {
+                return Err(StoreError::Corruption(format!("the commit that ends at {} of log file {} is of record {}, and the log before it comes to {}", at.end, at.segment, at.last_id, inner.last_id)));
             }
+            inner.damaged.extend(at.left_out);
             inner.commits += 1;
-            inner.log.off = end;
+            inner.log.off = at.end;
             if inner.due() {
-                let at = Position { segment: n, off: end, last_id: inner.last_id, commits: inner.commits, chain, catalog: inner.catalog()? };
+                let at = Position { segment: at.segment, off: at.end, last_id: inner.last_id, commits: inner.commits, chain: at.chain, catalog: inner.catalog()? };
                 inner.index.flush(&at)?;
             }
             Ok(())
         })?;
-        inner.damaged.extend(&reading.left_out);
-        inner.bad.extend(&reading.left_out);
+        if let Err(e) = fs::remove_file(&known) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
         inner.log = reading;
         if inner.commits == 0 {
             // A new store's first commit is its main branch, so that every open finds the same one.

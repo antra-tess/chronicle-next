@@ -155,4 +155,43 @@ for (let seed = Number(start); seed < Number(start) + Number(seeds); seed++) {
   s.close();
   fs.rmSync(tmp, { recursive: true });
 }
+{
+  // Only the store that was imported gets the rest, or what came after: not a copy that went another way, whatever tells them apart.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chronicle-switch-')), from = path.join(tmp, 'old'), to = path.join(tmp, 'new');
+  let s = Old.openOrCreate({ path: from });
+  s.registerState({ id: 'v', strategy: 'snapshot' });
+  s.setStateJson('v', 1);
+  const shard = (h) => path.join(from, 'blobs', h.slice(0, 2)), blob = s.storeBlob(Buffer.from('kept'.repeat(99)), 'text/plain');
+  s.close();
+  const early = path.join(tmp, 'early'), copy = (to) => { fs.rmSync(to, { recursive: true, force: true }); fs.cpSync(from, to, { recursive: true }); return to; };
+  const change = (dir, f) => { const k = Old.open({ path: dir }); f(k); k.close(); };
+  for (const [what, f] of [['a blob', (k) => k.storeBlob(Buffer.from('new'.repeat(99)), 'text/plain')], ['a branch number', (k) => { k.createBranch('x'); k.deleteBranch('x'); }]]) {
+    copy(early);
+    change(from, f);
+    fs.rmSync(to, { recursive: true, force: true });
+    assert.ok(run('import.mjs', from, to).ok);
+    const k = New.open({ path: to });
+    k.setStateJson('v', 2);
+    k.close();
+    const r = run('back.mjs', to, early);
+    assert.ok(!r.ok && /isn't as it was/.test(r.said), `${what}: ${r.said}`);
+    assert.ok(run('back.mjs', to, copy(path.join(tmp, 'right'))).ok, what);
+  }
+  copy(early);
+  change(from, (k) => k.createBranch('alpha'));
+  change(early, (k) => { k.createBranch('beta'); k.view('beta').setStateJson('v', 'B'); });
+  fs.rmSync(to, { recursive: true });
+  assert.ok(run('import.mjs', from, to).ok);
+  let r = run('import.mjs', early, to, 'rest');
+  assert.ok(!r.ok && /isn't that one/.test(r.said), r.said);
+  // Blobs that can't be listed stop it.
+  fs.renameSync(shard(blob), path.join(tmp, 'away'));
+  fs.symlinkSync(path.join(tmp, 'nowhere'), shard(blob));
+  r = run('import.mjs', from, path.join(tmp, 'again'));
+  assert.ok(!r.ok && /can't be listed/.test(r.said), r.said);
+  fs.renameSync(path.join(from, 'blobs'), path.join(tmp, 'all'));
+  r = run('import.mjs', from, path.join(tmp, 'again2'));
+  assert.ok(!r.ok && /no folder of blobs/.test(r.said), r.said);
+  fs.rmSync(tmp, { recursive: true });
+}
 console.log('all the same');

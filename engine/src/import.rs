@@ -513,6 +513,9 @@ pub struct Progress {
     old_hash: String,
     /// A hash of the catalog the import was given, which has the old store's branches and heads.
     catalog: String,
+    next_branch: u64,
+    /// A hash of the names of the old store's blobs.
+    blobs: String,
     pub segment: usize,
     pub off: u64,
     ids: Vec<(u64, u64)>,
@@ -532,7 +535,7 @@ impl Progress {
     pub fn is_all_of(&self, old: &Path, catalog: &[u8]) -> Result<bool> {
         let file = File::open(old.join("records.log"))?;
         let size = file.metadata()?.len();
-        Ok(size == self.old_size && blake3::hash(catalog).to_hex().as_str() == self.catalog && hash_of(&OldLog { file, size }, size)? == self.old_hash)
+        Ok(size == self.old_size && blake3::hash(catalog).to_hex().as_str() == self.catalog && next_branch(old)? == self.next_branch && names_of_blobs(old)? == self.blobs && hash_of(&OldLog { file, size }, size)? == self.old_hash)
     }
 }
 
@@ -561,7 +564,7 @@ pub fn names(old: &Path, new: Option<&Path>) -> Result<std::collections::BTreeSe
 /// Whether anything was written to the store at `new` since its import. Opening and closing it leaves only empty commits.
 fn changed_since(new: &Path, p: &Progress) -> Result<bool> {
     let mut changed = false;
-    Log::open(new, u64::MAX)?.replay(p.segment, p.off, &[], |frames, _, _, _, _| {
+    Log::open(new, u64::MAX)?.replay(p.segment, p.off, &[], |frames, _| {
         changed |= !frames.is_empty();
         Ok(())
     })?;
@@ -575,6 +578,36 @@ fn hash_of(log: &OldLog, size: u64) -> Result<String> {
     let mut h = blake3::Hasher::new();
     for at in (0..size).step_by(STEP as usize).chain([size.saturating_sub(1 << 20)]) {
         h.update(&log.read_at(at, piece.max(if at + (1 << 20) == size { 1 << 20 } else { 0 }).min(size - at) as usize)?);
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// The folders of the old store's blobs, by the first two digits of what they hold.
+fn shards(old: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let dir = old.join("blobs");
+    let cannot = |p: &Path, e: std::io::Error| std::io::Error::new(e.kind(), format!("the old store's blobs can't be listed at {}: {e}", p.display()));
+    let mut all = Vec::new();
+    for e in fs::read_dir(&dir).map_err(|e| cannot(&dir, e))? {
+        let p = e?.path();
+        let named = p.file_name().is_some_and(|n| n.len() == 2 && n.to_string_lossy().chars().all(|c| c.is_ascii_hexdigit()));
+        if named || p.is_dir() {
+            fs::read_dir(&p).map_err(|e| cannot(&p, e))?;
+            all.push(p);
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
+fn names_of_blobs(old: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for shard in shards(old)? {
+        let mut names = fs::read_dir(shard)?.map(|f| Ok(f?.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>>>()?;
+        names.retain(|n| n.len() == 64);
+        names.sort();
+        for n in names {
+            h.update(n.as_bytes());
+        }
     }
     Ok(h.finalize().to_hex().to_string())
 }
@@ -640,6 +673,13 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
         im.ids = b.ids.into_iter().collect();
         im.since = b.since.into_iter().map(|(b, s, id, base, unreadable)| ((b, s), Since { id, base, tree: None, unreadable })).collect();
     }
+    // A number never goes to another branch, so one that has isn't of this store.
+    for b in &c.branches {
+        let ours = b.id.parse().ok().and_then(|id: u64| im.inner.branches.get(&id));
+        if rest && ours.is_some_and(|o| o.name != b.name || o.created.0 != b.created) {
+            return Err(bad(format!("{} has another branch {} than the store that was imported, so it isn't that one", old.display(), b.id)));
+        }
+    }
     log.each(from, &mut |off, r| {
         im.sum.records += 1;
         if im.sum.records % 200_000 == 0 {
@@ -694,13 +734,15 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     inner.branch_change(&BranchChange::Current(current))?;
     say(&format!("records done: {} in {:.2} GB", sum.records, inner.log.size() as f64 / 1e9));
     drop(inner);
-    blobs(&old.join("blobs"), &store, &mut sum, say)?;
+    blobs(old, &store, &mut sum, say)?;
     store.sync()?;
     let inner = store.lock_inner();
     let p = Progress {
         old_size: size,
         old_hash: hash_of(&log, size)?,
         catalog: blake3::hash(catalog).to_hex().to_string(),
+        next_branch: next,
+        blobs: names_of_blobs(old)?,
         segment: inner.log.segment(),
         off: inner.log.off,
         ids: ids.into_iter().collect(),
@@ -718,22 +760,17 @@ pub fn import(old: &Path, new: &Path, catalog: &[u8], rest: bool, say: &mut dyn 
     Ok(sum)
 }
 
-fn blobs(dir: &Path, store: &Store, sum: &mut Summary, say: &mut dyn FnMut(&str)) -> Result<()> {
+fn blobs(old: &Path, store: &Store, sum: &mut Summary, say: &mut dyn FnMut(&str)) -> Result<()> {
     let read = |name: &str| -> Option<(String, u8, Vec<u8>)> {
-        let b = fs::read(dir.join(&name[..2]).join(name)).ok()?;
+        let b = fs::read(old.join("blobs").join(&name[..2]).join(name)).ok()?;
         if b.len() < 19 || &b[..4] != b"BLB\0" {
             return None;
         }
         let k = u16_at(&b, 5);
         Some((String::from_utf8(b.get(7..7 + k)?.to_vec()).ok()?, b[4], b.get(7 + k..b.len() - 4)?.to_vec()))
     };
-    let shards = fs::read_dir(dir).map_err(|e| std::io::Error::new(e.kind(), format!("the old store's blobs can't be listed at {}: {e}", dir.display())))?;
-    for shard in shards {
-        let shard = shard?;
-        if !shard.path().is_dir() {
-            continue;
-        }
-        for f in fs::read_dir(shard.path())? {
+    for shard in shards(old)? {
+        for f in fs::read_dir(shard)? {
             let name = f?.file_name().to_string_lossy().into_owned();
             let Ok(hash) = Hash::from_hex(&name) else { continue };
             if store.blob_len(&hash)?.is_some() {

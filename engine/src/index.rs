@@ -80,6 +80,18 @@ fn unseal(b: &[u8]) -> Result<&[u8]> {
     if crc32fast::hash(body).to_le_bytes() == sum { Ok(body) } else { Err(damaged()) }
 }
 
+/// The same with a name in the sum, so that it's only read under that one.
+fn sealed_as(name: &str, mut b: Vec<u8>) -> Vec<u8> {
+    let sum = crc32fast::hash(&[name.as_bytes(), &b].concat());
+    b.extend_from_slice(&sum.to_le_bytes());
+    b
+}
+
+fn unseal_as<'a>(name: &str, b: &'a [u8]) -> Result<&'a [u8]> {
+    let (body, sum) = b.split_at_checked(b.len().wrapping_sub(4)).ok_or_else(damaged)?;
+    if crc32fast::hash(&[name.as_bytes(), body].concat()).to_le_bytes() == sum { Ok(body) } else { Err(damaged()) }
+}
+
 fn damaged() -> StoreError {
     StoreError::Corruption("the index is damaged. Delete index.db, and the next open rebuilds it from the log".into())
 }
@@ -189,7 +201,7 @@ impl Index {
         if replace {
             tx.execute("delete from derived where name=?", [name]).map_err(db)?;
         }
-        tx.execute("insert into derived(name,d) values(?,?)", params![name, sealed(crate::codec::pack(data))]).map_err(db)?;
+        tx.execute("insert into derived(name,d) values(?,?)", params![name, sealed_as(name, crate::codec::pack(data))]).map_err(db)?;
         tx.commit().map_err(db)
     }
 
@@ -198,7 +210,7 @@ impl Index {
         let Some(c) = &self.db else { return Ok(vec![]) };
         let mut q = c.prepare_cached("select d from derived where name=? order by n").map_err(db)?;
         let rows = q.query_map([name], |r| r.get::<_, Vec<u8>>(0)).map_err(db)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
-        Ok(rows.into_iter().map(|d| crate::codec::unpack(unseal(&d)?)).collect::<Result<Vec<_>>>().unwrap_or_default())
+        Ok(rows.into_iter().map(|d| crate::codec::unpack(unseal_as(name, &d)?)).collect::<Result<Vec<_>>>().unwrap_or_default())
     }
 
     pub fn due(&self, rows: usize) -> bool {

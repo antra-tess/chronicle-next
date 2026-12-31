@@ -1,6 +1,7 @@
 // What the first chronicle's own library says of a store that its log alone doesn't: which branch is in use,
 // the branches, the states, and where each branch's states stand.
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
@@ -15,6 +16,8 @@ export function namesIn(old, now) {
 
 /** The catalog of the store at `from`, as JSON text. */
 export function catalogOf(JsStore, from, names) {
+  // Opening the store would make the folder again, and hide that it is gone.
+  if (!fs.existsSync(path.join(from, 'blobs'))) throw Error(`${from} has no folder of blobs`);
   const old = JsStore.open({ path: from });
   // Its lists come in another order each time, and two catalogs of one store have to be alike.
   const branches = old.listBranches().sort((a, b) => Number(a.id) - Number(b.id)), heads = [];

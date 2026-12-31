@@ -192,7 +192,7 @@ fn with_list(dir: &Path) -> Store {
     s
 }
 
-/// No bit of a frame's header can change what kind of record it is taken for.
+/// Whatever becomes of a frame's type, it is never taken for another.
 #[test]
 fn a_changed_type_never_hides_a_record() {
     let tmp = tempfile::tempdir().unwrap();
@@ -206,9 +206,9 @@ fn a_changed_type_never_hides_a_record() {
     let whole = std::fs::read(log(&dir, 1)).unwrap();
     let mut at = 0;
     while at < whole.len() {
-        for bit in 0..8 {
+        for change in 1..=255u8 {
             let mut b = whole.clone();
-            b[at + 8] ^= 1 << bit;
+            b[at + 8] ^= change;
             std::fs::write(log(&dir, 1), &b).unwrap();
             no_index(&dir);
             let r = Store::open(StoreConfig { path: dir.clone(), ..Default::default() });
@@ -217,7 +217,7 @@ fn a_changed_type_never_hides_a_record() {
                 assert_eq!(r.unwrap().stats().unwrap().record_count, 3);
                 continue;
             }
-            assert!(r.is_err(), "bit {bit} of the type at {at} went unnoticed");
+            assert!(r.is_err(), "the type at {at} changed by {change:#x} went unnoticed");
             assert_eq!(std::fs::read(log(&dir, 1)).unwrap(), b, "and nothing was written");
         }
         at += 9 + u32::from_le_bytes(whole[at..at + 4].try_into().unwrap()) as usize;
@@ -253,7 +253,7 @@ fn damage_to_what_was_synced_is_refused_after_a_crash() {
 
 #[test]
 fn a_list_set_again_leaves_nothing_on_a_damaged_item() {
-    for rebuilt in [false, true] {
+    for (rebuilt, read_first) in [(false, true), (true, true), (false, false), (true, false)] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("s");
         let s = with_list(&dir);
@@ -266,6 +266,13 @@ fn a_list_set_again_leaves_nothing_on_a_damaged_item() {
         spoil(&dir, b"an item to spoil");
         if rebuilt {
             no_index(&dir);
+        }
+        if !read_first {
+            let s = open(&dir);
+            let good = format!("[\"{long}\",\"y\",\"c\"]");
+            list(&s, &good);
+            assert_eq!(s.get_state_on(BranchId(1), "l").unwrap().unwrap(), good.as_bytes());
+            continue;
         }
         let s = open(&dir);
         assert!(s.get_state_on(BranchId(1), "l").is_err());
@@ -329,4 +336,95 @@ fn an_index_is_only_used_with_its_own_log() {
     let s = open(&made[1]);
     assert!(s.list_branches().iter().any(|b| b.name == "rite"));
     assert!(!s.list_branches().iter().any(|b| b.name == "left"));
+}
+
+/// A refused open leaves the next one just as well informed.
+#[test]
+fn a_refused_open_is_refused_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = open(&dir);
+    for i in 0..900 {
+        s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+    }
+    s.put_derived("d", b"x", true).unwrap();
+    s.abandon();
+    let mut b = std::fs::read(log(&dir, 1)).unwrap();
+    let end = b.len() - 3;
+    b[end] ^= 1;
+    std::fs::write(log(&dir, 1), &b).unwrap();
+    for _ in 0..3 {
+        assert!(Store::open(StoreConfig { path: dir.clone(), ..Default::default() }).is_err());
+        assert_eq!(std::fs::read(log(&dir, 1)).unwrap(), b);
+    }
+    b[end] ^= 1;
+    std::fs::write(log(&dir, 1), &b).unwrap();
+    assert_eq!(open(&dir).stats().unwrap().record_count, 900);
+    assert!(!dir.join("index.known").exists());
+}
+
+/// A damaged checksum of a piece of content costs that piece, not what came after it.
+#[test]
+fn a_damaged_checksum_costs_its_piece_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = with_list(&dir);
+    list(&s, "[\"an item whose checksum goes\",2]");
+    s.append_on(BranchId(1), RecordInput::raw("r", b"after".to_vec())).unwrap();
+    drop(s);
+    let mut b = std::fs::read(log(&dir, 1)).unwrap();
+    let what = b"\"an item whose checksum goes\"";
+    // The payload starts with a byte that says how it is packed.
+    let at = b.windows(what.len()).position(|w| w == what).unwrap() - 1;
+    b[at - 4] ^= 1;
+    std::fs::write(log(&dir, 1), b).unwrap();
+    no_index(&dir);
+    let s = open(&dir);
+    assert_eq!((s.stats().unwrap().record_count, s.recovery().unwrap().damaged_content), (2, 1));
+}
+
+/// Damage found by a rebuild is still known after one that was cut short.
+#[test]
+fn a_rebuild_cut_short_forgets_no_damage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = with_list(&dir);
+    list(&s, "[\"an item to spoil\",2]");
+    for i in 0..9000 {
+        s.append_on(BranchId(1), RecordInput::raw("r", noise(i as u8, 90))).unwrap();
+    }
+    drop(s);
+    spoil(&dir, b"an item to spoil");
+    no_index(&dir);
+    for _ in 0..3 {
+        let s = open(&dir);
+        assert!(dir.join("index.db").exists(), "premise: the rebuild saves its index on the way");
+        assert_eq!(s.recovery().unwrap().damaged_content, 1);
+        s.abandon();
+    }
+}
+
+/// What the index says of a record is held against the record before anything is built on it.
+#[test]
+fn a_changed_row_of_the_index_is_found_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("s");
+    let s = open(&dir);
+    for i in 1..=3 {
+        s.update_state_on(BranchId(1), "v", StateOperation::Set(i.to_string().into_bytes())).unwrap();
+    }
+    s.put_derived("one", b"1", true).unwrap();
+    s.put_derived("two", b"2", true).unwrap();
+    drop(s);
+    let c = rusqlite::Connection::open(dir.join("index.db")).unwrap();
+    assert_eq!(c.execute("update rec set seq=2 where id=3", []).unwrap(), 1);
+    c.execute("update derived set name='two' where name='one'", []).unwrap();
+    drop(c);
+    let s = open(&dir);
+    assert!(s.get_state_at_on(BranchId(1), "v", Sequence(2)).is_err());
+    assert!(s.create_branch_at("b", "main", Sequence(2)).is_err());
+    assert!(s.get_derived("two").unwrap().is_empty(), "it can be derived again");
+    drop(s);
+    no_index(&dir);
+    assert_eq!(open(&dir).get_state_at_on(BranchId(1), "v", Sequence(2)).unwrap().unwrap(), b"2");
 }

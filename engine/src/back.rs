@@ -39,7 +39,7 @@ pub fn since_import(path: &Path, old: &Path, catalog: &[u8], out: &mut dyn Write
         out.write_all(b"\n")?;
         Ok(())
     };
-    log.replay(p.segment, p.off, &[], |frames, _, _, _, _| {
+    log.replay(p.segment, p.off, &[], |frames, _| {
         for (kind, _, b) in frames {
             match *kind {
                 frame::RECORD | frame::UPDATE => {
